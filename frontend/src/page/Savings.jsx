@@ -168,7 +168,7 @@ export default function Savings() {
           </div>
           <div className="flex items-center gap-3">
             <span className="hidden sm:flex items-center gap-1.5 text-[10px] text-emerald-400 font-extrabold uppercase tracking-widest bg-emerald-500/10 border border-emerald-500/20 px-3 py-2 rounded-xl">
-              Saving Schemes • ₹10K & ₹13K @ ₹990/Wk
+              Saving Schemes • ₹10K, ₹13K & ₹15K @ ₹990/Wk
             </span>
             <button
               onClick={fetchSavings}

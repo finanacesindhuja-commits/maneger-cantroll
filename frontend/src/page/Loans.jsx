@@ -65,6 +65,17 @@ export default function Loans() {
       defaultStp: 150
     },
     { id: '15000_22w', value: 15000, label: '₹15,000 (22-Week Plan)' },
+    {
+      id: '15000_saving',
+      value: 15000,
+      label: '₹15,000 (Saving)',
+      isSaving: true,
+      weeks: 25,
+      weeklyAmount: 990,
+      emiAmount: 890,
+      savingPerWeek: 100,
+      defaultStp: 150
+    },
     { id: '20000', value: 20000, label: '₹20,000' }
   ];
 

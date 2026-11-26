@@ -1764,13 +1764,20 @@ app.get('/api/savings', cacheMiddleware(10), async (req, res) => {
     }
 
     const loanIds = loans.map(l => l.id);
+    const memberIds = loans.map(l => l.member_id).filter(Boolean);
 
-    const [staffRes, centersRes, schedulesRes, ledgerRes] = await Promise.all([
+    const [staffRes, centersRes, schedulesRes, ledgerRes, membersRes] = await Promise.all([
       supabase.from('staff').select('staff_id, branch, name'),
       supabase.from('centers').select('id, name, staff_id'),
       supabase.from('collection_schedules').select('id, member_id, week_number, amount, status, scheduled_date').in('member_id', loanIds),
-      supabase.from('member_savings').select('*').in('loan_id', loanIds).order('created_at', { ascending: false })
+      supabase.from('member_savings').select('*').in('loan_id', loanIds).order('created_at', { ascending: false }),
+      memberIds.length > 0 ? supabase.from('members').select('id, member_no').in('id', memberIds) : Promise.resolve({ data: [] })
     ]);
+
+    const memberNoMap = {};
+    (membersRes?.data || []).forEach(m => {
+      if (m.id) memberNoMap[String(m.id)] = m.member_no;
+    });
 
     const sqlReady = !(ledgerRes.error && /relation|does not exist|schema cache/i.test(ledgerRes.error.message || ''));
 
@@ -1826,9 +1833,12 @@ app.get('/api/savings', cacheMiddleware(10), async (req, res) => {
       totalWeeklySaving += effectiveWeeklySaving;
       totalWithdrawn += ledgerWithdrawn;
 
+      const resolvedMemberNo = memberNoMap[String(l.member_id)] || l.member_no || (l.member_id ? `LN-${l.member_id}` : `LN-${l.id}`);
+
       return {
         loan_id: l.id,
         member_id: l.member_id,
+        member_no: resolvedMemberNo,
         member_name: l.member_name,
         mobile_no: l.mobile_no || null,
         center_id: l.center_id,

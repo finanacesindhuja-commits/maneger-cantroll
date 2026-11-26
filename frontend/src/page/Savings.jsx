@@ -79,13 +79,31 @@ export default function Savings() {
   }, [members]);
 
   const filteredMembers = useMemo(() => {
-    const q = searchQuery.toLowerCase();
+    const rawQ = searchQuery.trim();
+    // Do not show all data by default: only show when user searches!
+    if (!rawQ) return [];
+
+    const q = rawQ.toLowerCase();
+    const cleanQ = q.replace(/[^a-z0-9]/g, '');
+
     return members.filter(m => {
+      const memberNo = (m.member_no || '').toLowerCase();
+      const cleanMemberNo = memberNo.replace(/[^a-z0-9]/g, '');
+      const memberName = (m.member_name || '').toLowerCase();
+      const centerName = (m.center_name || '').toLowerCase();
+      const mobile = (m.mobile_no || '').toString();
+      const loanId = (m.loan_id || '').toString();
+      const memberId = (m.member_id || '').toString();
+
       const matchesSearch =
-        (m.member_name || '').toLowerCase().includes(q) ||
-        (m.center_name || '').toLowerCase().includes(q) ||
-        (m.mobile_no || '').toString().includes(q) ||
-        (m.loan_id || '').toString().includes(q);
+        memberNo.includes(q) ||
+        (cleanQ && cleanMemberNo.includes(cleanQ)) ||
+        memberName.includes(q) ||
+        centerName.includes(q) ||
+        mobile.includes(q) ||
+        loanId === q ||
+        memberId === q;
+
       const matchesBranch = selectedBranch === 'All' || m.branch === selectedBranch;
       return matchesSearch && matchesBranch;
     });
@@ -224,20 +242,30 @@ export default function Savings() {
           </div>
         </div>
 
-        {/* Filters */}
+        {/* Filters & Search */}
         <div className="bg-[#09090e]/50 border border-white/[0.05] backdrop-blur-xl rounded-3xl p-5 mb-8 flex flex-col md:flex-row gap-4 justify-between items-center shadow-xl">
-          <div className="relative w-full md:w-80">
-            <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-500 w-4 h-4" />
+          <div className="relative w-full md:w-96">
+            <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 text-emerald-400 w-4 h-4" />
             <input
               type="text"
-              placeholder="Search member, mobile, center..."
+              placeholder="LN Number கொண்டு தேடவும் (e.g. LN-352182)..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full pl-10 pr-4 py-2.5 bg-white/5 border border-white/[0.08] rounded-2xl text-slate-200 text-xs font-bold focus:outline-none focus:border-emerald-500/50 transition-all"
+              className="w-full pl-10 pr-10 py-3 bg-white/5 border border-emerald-500/30 rounded-2xl text-slate-200 text-xs font-bold focus:outline-none focus:border-emerald-500 transition-all placeholder:text-slate-400"
+              autoFocus
             />
+            {searchQuery && (
+              <button
+                onClick={() => setSearchQuery('')}
+                className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white p-1 rounded-full hover:bg-white/10 transition-all"
+                title="Clear search"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
 
-          <div className="flex items-center gap-2 bg-white/5 border border-white/[0.08] rounded-2xl px-3 py-1.5 w-full md:w-auto">
+          <div className="flex items-center gap-2 bg-white/5 border border-white/[0.08] rounded-2xl px-4 py-2.5 w-full md:w-auto">
             <Building2 className="text-slate-500 w-3.5 h-3.5" />
             <span className="text-[10px] font-bold text-slate-500 uppercase">Branch:</span>
             <select
@@ -277,10 +305,31 @@ export default function Savings() {
                       </div>
                     </td>
                   </tr>
+                ) : !searchQuery.trim() ? (
+                  <tr>
+                    <td colSpan="7" className="px-6 py-20 text-center">
+                      <div className="flex flex-col items-center justify-center gap-3 py-6">
+                        <div className="p-4 bg-emerald-500/10 rounded-2xl border border-emerald-500/20 text-emerald-400">
+                          <Search className="w-8 h-8" />
+                        </div>
+                        <span className="text-sm font-extrabold text-slate-200 uppercase tracking-wider">
+                          LN Number கொண்டு தேடவும்
+                        </span>
+                        <p className="text-xs text-slate-400 max-w-md text-center leading-relaxed">
+                          உறுப்பினரின் சேமிப்பு விவரங்களைப் பார்க்க மேலே உள்ள Search Box-ல் <span className="text-amber-400 font-mono font-bold">LN Number</span> (எ.கா: <span className="text-amber-400 font-mono font-bold">LN-352182</span> அல்லது <span className="text-amber-400 font-mono font-bold">352182</span>), பெயர் அல்லது மொபைல் எண்ணை உள்ளிடவும்.
+                        </p>
+                      </div>
+                    </td>
+                  </tr>
                 ) : filteredMembers.length === 0 ? (
                   <tr>
-                    <td colSpan="7" className="px-6 py-20 text-center text-slate-500 font-bold">
-                      <span className="uppercase text-[10px] tracking-wider">No saving plan members found yet.</span>
+                    <td colSpan="7" className="px-6 py-20 text-center text-slate-400 font-bold">
+                      <div className="flex flex-col items-center justify-center gap-2 py-4">
+                        <AlertTriangle className="w-6 h-6 text-amber-400" />
+                        <span className="uppercase text-xs tracking-wider">
+                          "{searchQuery}" என்ற LN Number அல்லது பெயரில் சேமிப்பு விவரம் கிடைக்கவில்லை.
+                        </span>
+                      </div>
                     </td>
                   </tr>
                 ) : filteredMembers.map((m) => {
@@ -289,7 +338,12 @@ export default function Savings() {
                     <tr key={m.loan_id} className="hover:bg-white/[0.02] transition-all">
                       <td className="px-6 py-4">
                         <div className="font-extrabold text-white text-sm uppercase">{m.member_name}</div>
-                        <div className="text-[9px] text-slate-500 font-bold uppercase mt-0.5">Loan #{m.loan_id}</div>
+                        <div className="flex items-center gap-2 mt-1">
+                          <span className="text-[10px] font-mono font-black text-amber-400 bg-amber-500/10 border border-amber-500/20 px-2 py-0.5 rounded tracking-wider">
+                            {m.member_no || `LN-${m.member_id || m.loan_id}`}
+                          </span>
+                          <span className="text-[9px] text-slate-500 font-bold uppercase">Loan #{m.loan_id}</span>
+                        </div>
                         {m.mobile_no && (
                           <a href={`tel:${m.mobile_no}`} className="inline-flex items-center gap-1 mt-1 text-[10px] font-bold text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-2 py-0.5 rounded">
                             <Phone size={9} /> {m.mobile_no}

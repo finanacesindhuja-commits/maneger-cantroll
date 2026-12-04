@@ -1270,26 +1270,53 @@ async function creditWeeklySavingsForSchedules(schedulesList, actorId) {
   }
 }
 
+// Helper: mark matching Paid/Partial schedules Received while preserving existing RO collection timestamps (approved_at)
+async function markSchedulesReceivedPreserveTimestamp(matchingRows, managerId = 'Manager') {
+  if (!Array.isArray(matchingRows) || matchingRows.length === 0) return [];
+
+  const withTimestampIds = matchingRows.filter(r => r.approved_at).map(r => r.id);
+  const withoutTimestampIds = matchingRows.filter(r => !r.approved_at).map(r => r.id);
+  const updatedRows = [];
+
+  if (withTimestampIds.length > 0) {
+    const { data, error } = await supabase
+      .from('collection_schedules')
+      .update({ status: 'Received', approved_by: managerId })
+      .in('id', withTimestampIds)
+      .select();
+    if (error) throw error;
+    updatedRows.push(...(data || []));
+  }
+
+  if (withoutTimestampIds.length > 0) {
+    const { data, error } = await supabase
+      .from('collection_schedules')
+      .update({ status: 'Received', approved_by: managerId, approved_at: new Date().toISOString() })
+      .in('id', withoutTimestampIds)
+      .select();
+    if (error) throw error;
+    updatedRows.push(...(data || []));
+  }
+
+  await creditWeeklySavingsForSchedules(updatedRows, managerId);
+  flushCache();
+  return updatedRows;
+}
+
 // Mark all schedules for a center on a specific date as received
 app.put('/api/schedules/receive-bulk', async (req, res) => {
   const { centerId, scheduledDate, staffId } = req.body;
   try {
-    const { data, error } = await supabase
+    const { data: matchingRows, error: matchErr } = await supabase
       .from('collection_schedules')
-      .update({
-        status: 'Received',
-        approved_by: staffId,
-        approved_at: new Date().toISOString()
-      })
+      .select('id, approved_at')
       .eq('center_id', centerId)
       .eq('scheduled_date', scheduledDate)
-      .in('status', ['Paid', 'Partial'])
-      .select();
+      .in('status', ['Paid', 'Partial']);
 
-    if (error) throw error;
-    await creditWeeklySavingsForSchedules(data, staffId);
-    flushCache();
-    res.json({ message: `Successfully received ${data.length} schedules`, count: data.length });
+    if (matchErr) throw matchErr;
+    const updatedRows = await markSchedulesReceivedPreserveTimestamp(matchingRows, staffId || 'Manager');
+    res.json({ message: `Successfully received ${updatedRows.length} schedules`, count: updatedRows.length });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -1434,39 +1461,7 @@ app.put('/api/schedules/receive-staff-bulk', async (req, res) => {
       return res.json({ message: 'No pending paid schedules to receive', count: 0 });
     }
 
-    const withTimestampIds = matchingRows.filter(r => r.approved_at).map(r => r.id);
-    const withoutTimestampIds = matchingRows.filter(r => !r.approved_at).map(r => r.id);
-    const updatedRows = [];
-
-    if (withTimestampIds.length > 0) {
-      const { data, error } = await supabase
-        .from('collection_schedules')
-        .update({
-          status: 'Received',
-          approved_by: managerId || 'Manager'
-        })
-        .in('id', withTimestampIds)
-        .select();
-      if (error) throw error;
-      updatedRows.push(...(data || []));
-    }
-
-    if (withoutTimestampIds.length > 0) {
-      const { data, error } = await supabase
-        .from('collection_schedules')
-        .update({
-          status: 'Received',
-          approved_by: managerId || 'Manager',
-          approved_at: new Date().toISOString()
-        })
-        .in('id', withoutTimestampIds)
-        .select();
-      if (error) throw error;
-      updatedRows.push(...(data || []));
-    }
-
-    await creditWeeklySavingsForSchedules(updatedRows, managerId || 'Manager');
-    flushCache();
+    const updatedRows = await markSchedulesReceivedPreserveTimestamp(matchingRows, managerId || 'Manager');
     res.json({ message: `Staff collections received: ${updatedRows.length}`, count: updatedRows.length });
   } catch (error) {
     console.error('Staff bulk receive error:', error);
@@ -1679,18 +1674,18 @@ app.get('/api/staff-daily-performance', cacheMiddleware(10), async (req, res) =>
       throw lastError;
     };
 
-    // 3. Fetch regular schedules for selected date & OD schedules collected on selected IST date
-    const [schedules, odSchedules] = await Promise.all([
+    // 3. Fetch regular schedules for selected date & other-date (OD / Advance) schedules collected on selected IST date
+    const [schedules, otherDateSchedules] = await Promise.all([
       fetchSchedulesWithFallback((q) => q.eq('scheduled_date', date)),
       fetchSchedulesWithFallback((q) =>
-        q.lt('scheduled_date', date)
+        q.neq('scheduled_date', date)
           .in('status', ['Paid', 'Received', 'Partial'])
           .gte('approved_at', istStartIso)
           .lte('approved_at', istEndIso)
       )
     ]);
 
-    const allRelevantSchedules = [...schedules, ...odSchedules];
+    const allRelevantSchedules = [...schedules, ...otherDateSchedules];
 
     // 3b. Fetch loan amounts and member LN numbers (member_no)
     const toNumericIds = (vals) => [...new Set(vals.map(Number).filter(n => Number.isFinite(n) && n > 0))];
@@ -1819,13 +1814,16 @@ app.get('/api/staff-daily-performance', cacheMiddleware(10), async (req, res) =>
           od_penalty: 0,
           od_collected: 0,
           od_bills_count: 0,
+          advance_collected: 0,
+          advance_bills_count: 0,
           pending_receive_ids: [],
           centers: {},
-          od_bills: []
+          od_bills: [],
+          advance_bills: []
         };
       });
 
-    // 6a. Aggregate regular schedules for selected date
+    // 6a. Aggregate regular schedules for selected date (only count cash actually collected on selected IST date)
     schedules.forEach(s => {
       const centerInfo = centerToStaff[s.center_id];
       if (!centerInfo || !centerInfo.staff_id) return;
@@ -1833,18 +1831,22 @@ app.get('/api/staff-daily-performance', cacheMiddleware(10), async (req, res) =>
       if (!staffMap[sid]) return;
 
       const amt = Number(s.amount) || 0;
-      const isCollected = s.status === 'Paid' || s.status === 'Received' || s.status === 'Partial';
-      const collAmt = isCollected ? (Number(s.collected_amount) || amt) : 0;
-      const regPenalty = isCollected ? Math.max(0, collAmt - amt) : 0;
+      const isPaidStatus = s.status === 'Paid' || s.status === 'Received' || s.status === 'Partial';
+      const collectedIstDate = s.approved_at ? getIstDateStr(new Date(s.approved_at)) : null;
+      const paidOnDifferentDate = isPaidStatus && Boolean(collectedIstDate) && collectedIstDate !== date;
+      const isCollectedOnSelectedDate = isPaidStatus && !paidOnDifferentDate;
+      const rawPaidAmt = isPaidStatus ? (Number(s.collected_amount) || amt) : 0;
+      const collAmt = isCollectedOnSelectedDate ? rawPaidAmt : 0;
+      const regPenalty = isCollectedOnSelectedDate ? Math.max(0, collAmt - amt) : 0;
 
       staffMap[sid].target += amt;
       staffMap[sid].collected += collAmt;
       staffMap[sid].regular_penalty += regPenalty;
       staffMap[sid].regular_total_bills += 1;
-      if (isCollected) {
+      if (isCollectedOnSelectedDate) {
         staffMap[sid].regular_paid_bills += 1;
       }
-      if (s.status === 'Paid' || s.status === 'Partial') {
+      if (isCollectedOnSelectedDate && (s.status === 'Paid' || s.status === 'Partial')) {
         staffMap[sid].pending_receive_ids.push(s.id);
       }
 
@@ -1877,13 +1879,16 @@ app.get('/api/staff-daily-performance', cacheMiddleware(10), async (req, res) =>
         saving_amount: Number(s.saving_amount) || 0,
         total_loan: meta.totalLoan,
         collected: collAmt,
+        paid_other_date: paidOnDifferentDate ? collectedIstDate : null,
+        paid_other_type: paidOnDifferentDate ? (collectedIstDate > date ? 'late' : 'advance') : null,
+        actual_collected_amount: paidOnDifferentDate ? rawPaidAmt : collAmt,
         status: s.status
       });
     });
 
-    // 6b. Aggregate OD schedules collected on selected IST date
+    // 6b. Aggregate OD (< date) & Advance (> date) schedules collected on selected IST date
     const selectedDateMs = new Date(`${date}T00:00:00Z`).getTime();
-    odSchedules.forEach(s => {
+    otherDateSchedules.forEach(s => {
       const centerInfo = centerToStaff[s.center_id];
       if (!centerInfo || !centerInfo.staff_id) return;
       const sid = centerInfo.staff_id;
@@ -1891,49 +1896,74 @@ app.get('/api/staff-daily-performance', cacheMiddleware(10), async (req, res) =>
 
       const amt = Number(s.amount) || 0;
       const collAmt = Number(s.collected_amount) || amt;
-      const penalty = Math.max(0, collAmt - amt);
-      const emiCollected = Math.max(0, collAmt - penalty);
       const dueDateMs = s.scheduled_date ? new Date(`${s.scheduled_date}T00:00:00Z`).getTime() : selectedDateMs;
-      const daysLate = Math.max(0, Math.round((selectedDateMs - dueDateMs) / 86400000));
+      const isAdvance = s.scheduled_date > date;
+      const meta = resolveScheduleMeta(s);
 
-      staffMap[sid].od_emi_collected += emiCollected;
-      staffMap[sid].od_penalty += penalty;
-      staffMap[sid].od_collected += collAmt;
-      staffMap[sid].od_bills_count += 1;
       if (s.status === 'Paid' || s.status === 'Partial') {
         staffMap[sid].pending_receive_ids.push(s.id);
       }
 
-      const meta = resolveScheduleMeta(s);
-      staffMap[sid].od_bills.push({
-        schedule_id: s.id,
-        center_id: s.center_id,
-        center_name: centerInfo.center_name || s.center_name || 'Unknown',
-        loan_id: meta.resolvedLoanId,
-        member_id: meta.resolvedMemberId,
-        member_no: meta.resolvedMemberNo,
-        member_name: s.member_name,
-        scheduled_date: s.scheduled_date,
-        week_number: s.week_number || null,
-        amount: amt,
-        emi_collected: emiCollected,
-        penalty,
-        collected: collAmt,
-        total_loan: meta.totalLoan,
-        days_late: daysLate,
-        status: s.status,
-        collected_at: s.approved_at
-      });
+      if (isAdvance) {
+        const daysEarly = Math.max(1, Math.round((dueDateMs - selectedDateMs) / 86400000));
+        staffMap[sid].advance_collected += collAmt;
+        staffMap[sid].advance_bills_count += 1;
+        staffMap[sid].advance_bills.push({
+          schedule_id: s.id,
+          center_id: s.center_id,
+          center_name: centerInfo.center_name || s.center_name || 'Unknown',
+          loan_id: meta.resolvedLoanId,
+          member_id: meta.resolvedMemberId,
+          member_no: meta.resolvedMemberNo,
+          member_name: s.member_name,
+          scheduled_date: s.scheduled_date,
+          week_number: s.week_number || null,
+          amount: amt,
+          collected: collAmt,
+          total_loan: meta.totalLoan,
+          days_early: daysEarly,
+          status: s.status,
+          collected_at: s.approved_at
+        });
+      } else {
+        const penalty = Math.max(0, collAmt - amt);
+        const emiCollected = Math.max(0, collAmt - penalty);
+        const daysLate = Math.max(0, Math.round((selectedDateMs - dueDateMs) / 86400000));
+
+        staffMap[sid].od_emi_collected += emiCollected;
+        staffMap[sid].od_penalty += penalty;
+        staffMap[sid].od_collected += collAmt;
+        staffMap[sid].od_bills_count += 1;
+        staffMap[sid].od_bills.push({
+          schedule_id: s.id,
+          center_id: s.center_id,
+          center_name: centerInfo.center_name || s.center_name || 'Unknown',
+          loan_id: meta.resolvedLoanId,
+          member_id: meta.resolvedMemberId,
+          member_no: meta.resolvedMemberNo,
+          member_name: s.member_name,
+          scheduled_date: s.scheduled_date,
+          week_number: s.week_number || null,
+          amount: amt,
+          emi_collected: emiCollected,
+          penalty,
+          collected: collAmt,
+          total_loan: meta.totalLoan,
+          days_late: daysLate,
+          status: s.status,
+          collected_at: s.approved_at
+        });
+      }
     });
 
     // 7. Format result
     const result = Object.values(staffMap)
-      .filter(s => s.target > 0 || s.od_collected > 0)
+      .filter(s => s.target > 0 || s.od_collected > 0 || s.advance_collected > 0)
       .map(s => {
         const regularPrincipal = Math.max(0, s.collected - s.regular_penalty);
         const totalPenalty = s.regular_penalty + s.od_penalty;
-        const totalCollected = s.collected + s.od_collected;
-        const totalBillsEntered = s.regular_paid_bills + s.od_bills_count;
+        const totalCollected = s.collected + s.od_collected + s.advance_collected;
+        const totalBillsEntered = s.regular_paid_bills + s.od_bills_count + s.advance_bills_count;
         return {
           staff_id: s.staff_id,
           staff_name: s.staff_name,
@@ -1945,6 +1975,8 @@ app.get('/api/staff-daily-performance', cacheMiddleware(10), async (req, res) =>
           od_emi_collected: s.od_emi_collected,
           od_penalty: s.od_penalty,
           od_collected: s.od_collected,
+          advance_collected: s.advance_collected,
+          advance_bills_count: s.advance_bills_count,
           total_penalty: totalPenalty,
           total_collected: totalCollected,
           regular_total_bills: s.regular_total_bills,
@@ -1955,7 +1987,8 @@ app.get('/api/staff-daily-performance', cacheMiddleware(10), async (req, res) =>
           pending: Math.max(0, s.target - s.collected),
           efficiency: s.target > 0 ? Math.round((s.collected / s.target) * 100) : 100,
           centers: Object.values(s.centers),
-          od_bills: s.od_bills.sort((a, b) => (a.scheduled_date || '').localeCompare(b.scheduled_date || ''))
+          od_bills: s.od_bills.sort((a, b) => (a.scheduled_date || '').localeCompare(b.scheduled_date || '')),
+          advance_bills: s.advance_bills.sort((a, b) => (a.scheduled_date || '').localeCompare(b.scheduled_date || ''))
         };
       })
       .sort((a, b) => b.total_collected - a.total_collected || b.efficiency - a.efficiency);

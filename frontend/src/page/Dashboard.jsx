@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import {
   TrendingUp, Users, CheckCircle2, Clock, Calendar, RefreshCw,
   User, Menu, DollarSign, Award, Activity, Sparkles, Building2,
-  ArrowUpRight, Zap, Target, BarChart3
+  ArrowUpRight, Zap, Target, BarChart3, AlertCircle
 } from 'lucide-react';
 import { API_URL } from '../config';
 import Sidebar from '../components/Sidebar';
@@ -32,7 +32,8 @@ export default function Dashboard() {
 
   const [stats, setStats] = useState({
     totalDisbursed: 0, totalApprovedMembers: 0,
-    pendingDisbursement: 0, missingAmount: 0
+    pendingDisbursement: 0, missingAmount: 0,
+    pendingSanctionCount: 0, pendingReceiptCount: 0, pendingReceiptAmount: 0
   });
   const [sanctionTracker, setSanctionTracker] = useState([]);
   const [staffPerformance, setStaffPerformance] = useState([]);
@@ -91,6 +92,7 @@ export default function Dashboard() {
   const statCards = [
     {
       label: 'Total Credited (Month)',
+      sub: 'Disbursed this month',
       value: `₹${(stats.totalDisbursed || 0).toLocaleString()}`,
       icon: <CheckCircle2 className="w-5 h-5 text-emerald-400" />,
       iconBg: 'bg-emerald-500/10 border-emerald-500/20',
@@ -98,19 +100,35 @@ export default function Dashboard() {
       borderCls: 'border-emerald-500/20',
       glow: 'shadow-[0_0_30px_rgba(16,185,129,0.05)]',
       badge: null,
+      onClick: null,
     },
     {
-      label: 'Pending Collection',
+      label: 'Pending Collection (All)',
+      sub: 'Overdue + Late Fee',
       value: `₹${(stats.missingAmount || 0).toLocaleString()}`,
       icon: <Clock className="w-5 h-5 text-indigo-400" />,
       iconBg: 'bg-indigo-500/10 border-indigo-500/20',
       valueCls: 'text-indigo-400',
       borderCls: 'border-indigo-500/20',
       glow: 'shadow-[0_0_30px_rgba(99,102,241,0.05)]',
-      badge: null,
+      badge: <ArrowUpRight size={14} className="text-indigo-400/70" />,
+      onClick: () => navigate('/pending-collections'),
+    },
+    {
+      label: 'Awaiting Receive (Paid)',
+      sub: `${stats.pendingReceiptCount || 0} Bills with Staff`,
+      value: `₹${(stats.pendingReceiptAmount || 0).toLocaleString()}`,
+      icon: <DollarSign className="w-5 h-5 text-amber-400" />,
+      iconBg: 'bg-amber-500/10 border-amber-500/20',
+      valueCls: (stats.pendingReceiptCount || 0) > 0 ? 'text-amber-400' : 'text-white',
+      borderCls: (stats.pendingReceiptCount || 0) > 0 ? 'border-amber-500/30' : 'border-white/[0.05]',
+      glow: (stats.pendingReceiptCount || 0) > 0 ? 'shadow-[0_0_30px_rgba(245,158,11,0.06)]' : '',
+      badge: <ArrowUpRight size={14} className="text-amber-400/70" />,
+      onClick: () => navigate('/collections'),
     },
     {
       label: 'Pending Sanction',
+      sub: `${stats.pendingSanctionCount || 0} Centers Ready`,
       value: stats.totalApprovedMembers || 0,
       icon: <Users className="w-5 h-5 text-rose-400" />,
       iconBg: 'bg-rose-500/10 border-rose-500/20',
@@ -122,6 +140,88 @@ export default function Dashboard() {
           <Sparkles size={9} /> Action
         </span>
       ) : null,
+      onClick: () => navigate('/loans'),
+    },
+  ];
+
+  // Today's Live Collection Totals (Regular + OD + Penalty + Advance)
+  const todayTarget = staffPerformance.reduce((s, p) => s + (p.target || 0), 0);
+  const todayRegularCollected = staffPerformance.reduce((s, p) => s + (p.regular_collected ?? p.collected ?? 0), 0);
+  const todayOdEmi = staffPerformance.reduce((s, p) => s + (p.od_emi_collected || 0), 0);
+  const todayPenalty = staffPerformance.reduce((s, p) => s + (p.total_penalty ?? p.od_penalty ?? 0), 0);
+  const todayAdvance = staffPerformance.reduce((s, p) => s + (p.advance_collected || 0), 0);
+  const todayTotalCash = staffPerformance.reduce((s, p) => s + (p.total_collected ?? p.collected ?? 0), 0);
+  const todayPending = staffPerformance.reduce((s, p) => s + (p.pending || 0), 0);
+
+  const todayRegularScheduledBills = staffPerformance.reduce((s, p) => s + (p.regular_total_bills || 0), 0);
+  const todayRegularPaidBills = staffPerformance.reduce((s, p) => s + (p.regular_paid_bills || 0), 0);
+  const todayOdBills = staffPerformance.reduce((s, p) => s + (p.od_bills_count || 0), 0);
+  const todayAdvanceBills = staffPerformance.reduce((s, p) => s + (p.advance_bills_count || 0), 0);
+  const todayTotalBills = todayRegularPaidBills + todayOdBills + todayAdvanceBills;
+  const todayEfficiency = todayTarget > 0
+    ? Math.round((staffPerformance.reduce((s, p) => s + (p.collected || 0), 0) / todayTarget) * 100)
+    : (todayTotalCash > 0 ? 100 : 0);
+
+  const todayCollectionBoxes = [
+    {
+      label: 'Regular Target',
+      value: `₹${todayTarget.toLocaleString()}`,
+      sub: `${todayRegularScheduledBills} Bills Scheduled • ₹${todayPending.toLocaleString()} Left`,
+      icon: <Target className="w-4 h-4 text-slate-300" />,
+      iconBg: 'bg-white/5 border-white/10',
+      labelCls: 'text-slate-400',
+      valueCls: 'text-white',
+      cardCls: 'bg-[#09090e]/60 border-white/10',
+    },
+    {
+      label: 'Regular Collection',
+      value: `₹${todayRegularCollected.toLocaleString()}`,
+      sub: `${todayRegularPaidBills}/${todayRegularScheduledBills} Bills • ${todayEfficiency}% Done`,
+      icon: <CheckCircle2 className="w-4 h-4 text-emerald-400" />,
+      iconBg: 'bg-emerald-500/10 border-emerald-500/20',
+      labelCls: 'text-emerald-400',
+      valueCls: 'text-emerald-400',
+      cardCls: 'bg-[#09090e]/60 border-emerald-500/20',
+    },
+    {
+      label: 'OD Collection',
+      value: `₹${todayOdEmi.toLocaleString()}`,
+      sub: `${todayOdBills} OD Bills Recovered`,
+      icon: <AlertCircle className="w-4 h-4 text-amber-400" />,
+      iconBg: 'bg-amber-500/10 border-amber-500/20',
+      labelCls: 'text-amber-400',
+      valueCls: 'text-amber-400',
+      cardCls: 'bg-[#09090e]/60 border-amber-500/20',
+    },
+    {
+      label: 'Penalty (Late Fee)',
+      value: `₹${todayPenalty.toLocaleString()}`,
+      sub: 'Late Charges Today',
+      icon: <Zap className="w-4 h-4 text-rose-400" />,
+      iconBg: 'bg-rose-500/10 border-rose-500/20',
+      labelCls: 'text-rose-400',
+      valueCls: 'text-rose-400',
+      cardCls: 'bg-[#09090e]/60 border-rose-500/20',
+    },
+    {
+      label: 'Advance Collection',
+      value: `₹${todayAdvance.toLocaleString()}`,
+      sub: `${todayAdvanceBills} Future Bills Early`,
+      icon: <Calendar className="w-4 h-4 text-cyan-400" />,
+      iconBg: 'bg-cyan-500/10 border-cyan-500/20',
+      labelCls: 'text-cyan-400',
+      valueCls: 'text-cyan-400',
+      cardCls: 'bg-[#09090e]/60 border-cyan-500/20',
+    },
+    {
+      label: 'Total Cash Today',
+      value: `₹${todayTotalCash.toLocaleString()}`,
+      sub: `Reg+OD+Pen+Adv • ${todayTotalBills} Bills`,
+      icon: <TrendingUp className="w-4 h-4 text-white" />,
+      iconBg: 'bg-white/15 border-white/20',
+      labelCls: 'text-white/85',
+      valueCls: 'text-white',
+      cardCls: 'bg-gradient-to-br from-indigo-600/90 to-purple-700/90 border-indigo-400/30 shadow-xl shadow-indigo-500/15',
     },
   ];
 
@@ -214,12 +314,13 @@ export default function Dashboard() {
           </div>
         </header>
 
-        {/* ── Stats Cards ── */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-8">
+        {/* ── Stats Cards (Overall System) ── */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 mb-8">
           {statCards.map((s, i) => (
             <div
               key={i}
-              className={`bg-[#09090e]/60 border backdrop-blur-xl p-5 md:p-6 rounded-3xl relative overflow-hidden hover:-translate-y-0.5 transition-all duration-300 ${s.borderCls} ${s.glow}`}
+              onClick={s.onClick || undefined}
+              className={`bg-[#09090e]/60 border backdrop-blur-xl p-5 md:p-6 rounded-3xl relative overflow-hidden hover:-translate-y-0.5 transition-all duration-300 ${s.borderCls} ${s.glow} ${s.onClick ? 'cursor-pointer' : ''}`}
             >
               <div className="absolute -right-5 -top-5 w-24 h-24 bg-white/[0.02] rounded-full blur-2xl" />
               <div className="flex items-start justify-between mb-4">
@@ -228,11 +329,55 @@ export default function Dashboard() {
                 </div>
                 {s.badge}
               </div>
-              <p className="text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1.5">{s.label}</p>
+              <p className="text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1">{s.label}</p>
               <h3 className={`text-2xl md:text-3xl font-black tracking-tight ${s.valueCls}`}>{s.value}</h3>
+              {s.sub && <p className="text-[9px] font-bold text-slate-500 uppercase tracking-wider mt-1.5">{s.sub}</p>}
             </div>
           ))}
         </div>
+
+        {/* ── Today's Live Collection Boxes (Regular + OD + Penalty + Advance + Total) ── */}
+        <section className="mb-8">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-4">
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <h2 className="text-xs font-black text-white uppercase tracking-widest flex items-center gap-2">
+                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                Today&apos;s Live Collection Boxes
+              </h2>
+              <span className="text-[10px] font-black text-indigo-300 bg-indigo-500/10 border border-indigo-500/20 px-2.5 py-1 rounded-xl uppercase tracking-wider">
+                {todayTotalBills} Bills Entered ({todayRegularPaidBills} Reg + {todayOdBills} OD{todayAdvanceBills > 0 ? ` + ${todayAdvanceBills} Adv` : ''})
+              </span>
+            </div>
+            <button
+              onClick={() => navigate('/collections')}
+              className="self-start sm:self-auto inline-flex items-center gap-1.5 text-[10px] font-black uppercase tracking-widest text-indigo-400 hover:text-white bg-indigo-500/10 hover:bg-indigo-600 border border-indigo-500/20 px-3.5 py-2 rounded-xl transition-all"
+            >
+              View Date-wise Details <ArrowUpRight size={13} />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-4">
+            {todayCollectionBoxes.map((box, idx) => (
+              <div
+                key={idx}
+                onClick={() => navigate('/collections')}
+                className={`border backdrop-blur-xl p-4 md:p-5 rounded-3xl relative overflow-hidden cursor-pointer hover:-translate-y-0.5 transition-all duration-300 ${box.cardCls}`}
+              >
+                <div className="flex items-center justify-between mb-3">
+                  <div className={`p-2 rounded-xl border ${box.iconBg}`}>
+                    {box.icon}
+                  </div>
+                  <ArrowUpRight size={13} className="text-white/30" />
+                </div>
+                <p className={`text-[10px] font-black uppercase tracking-widest mb-1 ${box.labelCls}`}>{box.label}</p>
+                <h3 className={`text-xl md:text-2xl font-black tracking-tight ${box.valueCls}`}>{box.value}</h3>
+                <p className="text-[9px] font-bold text-slate-400/80 uppercase tracking-wider mt-1.5 truncate" title={box.sub}>
+                  {box.sub}
+                </p>
+              </div>
+            ))}
+          </div>
+        </section>
 
         {/* ── Main 2-column Layout ── */}
         <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
@@ -389,12 +534,19 @@ export default function Dashboard() {
                 ) : staffPerformance.map((staff, index) => {
                   const ec = efficiencyColor(staff.efficiency);
                   const initials = staff.staff_name.split(' ').map(n => n[0]).slice(0, 2).join('');
+                  const regCollected = staff.regular_collected ?? staff.collected ?? 0;
+                  const odEmi = staff.od_emi_collected || 0;
+                  const penaltyAmt = staff.total_penalty ?? staff.od_penalty ?? 0;
+                  const advAmt = staff.advance_collected || 0;
+                  const totalCash = staff.total_collected ?? (regCollected + odEmi + penaltyAmt + advAmt);
+                  const totalBills = staff.total_bills_entered ?? ((staff.regular_paid_bills || 0) + (staff.od_bills_count || 0) + (staff.advance_bills_count || 0));
                   return (
                     <div
                       key={staff.staff_id}
-                      className="p-4 bg-white/[0.02] hover:bg-white/[0.04] border border-white/[0.04] hover:border-white/[0.08] rounded-2xl transition-all duration-200 group"
+                      onClick={() => navigate('/collections')}
+                      className="p-4 bg-white/[0.02] hover:bg-white/[0.04] border border-white/[0.04] hover:border-indigo-500/30 rounded-2xl transition-all duration-200 group cursor-pointer"
                     >
-                      {/* Staff name + efficiency */}
+                      {/* Staff name + bills + efficiency */}
                       <div className="flex items-center justify-between mb-3">
                         <div className="flex items-center gap-2.5 min-w-0">
                           <div className={`w-8 h-8 rounded-xl flex items-center justify-center font-black text-[10px] uppercase shrink-0 ${
@@ -411,9 +563,30 @@ export default function Dashboard() {
                             <p className="text-[9px] text-slate-600 font-bold uppercase">{staff.branch || 'N/A'}</p>
                           </div>
                         </div>
-                        <span className={`text-[10px] font-black px-2 py-0.5 rounded-lg shrink-0 ml-2 ${ec.bg} ${ec.text}`}>
-                          {staff.efficiency}%
-                        </span>
+                        <div className="flex items-center gap-1.5 shrink-0 ml-2">
+                          <span className="text-[9px] font-black px-2 py-0.5 rounded-lg bg-white/5 border border-white/10 text-slate-300">
+                            {totalBills} Bills
+                          </span>
+                          <span className={`text-[10px] font-black px-2 py-0.5 rounded-lg ${ec.bg} ${ec.text}`}>
+                            {staff.efficiency}%
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Mini breakdown tags */}
+                      <div className="grid grid-cols-3 gap-1.5 mb-2.5 text-[9px] font-bold">
+                        <div className="bg-white/[0.02] border border-white/[0.04] rounded-lg px-2 py-1">
+                          <span className="text-slate-500 block text-[8px] uppercase">Regular</span>
+                          <span className="text-emerald-400">₹{regCollected.toLocaleString()}</span>
+                        </div>
+                        <div className="bg-white/[0.02] border border-white/[0.04] rounded-lg px-2 py-1">
+                          <span className="text-slate-500 block text-[8px] uppercase">OD + Pen</span>
+                          <span className="text-amber-400">₹{(odEmi + penaltyAmt).toLocaleString()}</span>
+                        </div>
+                        <div className="bg-indigo-500/10 border border-indigo-500/20 rounded-lg px-2 py-1">
+                          <span className="text-indigo-300 block text-[8px] uppercase">Total</span>
+                          <span className="text-white font-black">₹{totalCash.toLocaleString()}</span>
+                        </div>
                       </div>
 
                       {/* Progress bar */}
@@ -424,10 +597,12 @@ export default function Dashboard() {
                         />
                       </div>
 
-                      {/* Target vs Collected */}
+                      {/* Target vs Total */}
                       <div className="flex items-center justify-between text-[9px] font-bold uppercase tracking-wider">
                         <span className="text-slate-600">Target: <span className="text-slate-400">₹{(staff.target || 0).toLocaleString()}</span></span>
-                        <span className={`${ec.text}`}>₹{(staff.collected || 0).toLocaleString()}</span>
+                        <span className="text-indigo-300">
+                          {advAmt > 0 ? `Adv ₹${advAmt.toLocaleString()} • ` : ''}Cash: ₹{totalCash.toLocaleString()}
+                        </span>
                       </div>
                     </div>
                   );

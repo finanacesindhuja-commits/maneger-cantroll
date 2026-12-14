@@ -344,15 +344,16 @@ export default function Collections() {
 
         {/* Staff Performance List */}
         <div className="bg-white/[0.02] backdrop-blur-xl border border-white/5 rounded-[2.5rem] overflow-hidden shadow-2xl">
+          <div className="overflow-x-auto">
 
           {/* Table Header */}
-          <div className="hidden md:grid grid-cols-12 gap-3 px-8 py-4 border-b border-white/5 bg-white/[0.01]">
-            <div className="col-span-3 text-[10px] font-black text-slate-500 uppercase tracking-widest">Staff</div>
-            <div className="col-span-2 text-[10px] font-black text-slate-500 uppercase tracking-widest text-center">Bills Today</div>
-            <div className="col-span-2 text-[10px] font-black text-slate-500 uppercase tracking-widest text-right">Regular</div>
-            <div className="col-span-2 text-[10px] font-black text-slate-500 uppercase tracking-widest text-right">OD + Penalty</div>
-            <div className="col-span-2 text-[10px] font-black text-indigo-400 uppercase tracking-widest text-right">Total Cash</div>
-            <div className="col-span-1 text-[10px] font-black text-slate-500 uppercase tracking-widest text-right">Action</div>
+          <div className="hidden md:grid md:min-w-[840px] grid-cols-[minmax(190px,2.2fr)_minmax(110px,1.2fr)_minmax(115px,1.3fr)_minmax(130px,1.5fr)_minmax(115px,1.3fr)_minmax(140px,1.5fr)] gap-4 px-6 lg:px-8 py-4 border-b border-white/5 bg-white/[0.01] items-center">
+            <div className="text-[10px] font-black text-slate-500 uppercase tracking-widest">Staff</div>
+            <div className="text-[10px] font-black text-slate-500 uppercase tracking-widest text-center">Bills Today</div>
+            <div className="text-[10px] font-black text-slate-500 uppercase tracking-widest text-right">Regular</div>
+            <div className="text-[10px] font-black text-slate-500 uppercase tracking-widest text-right">OD + Penalty</div>
+            <div className="text-[10px] font-black text-indigo-400 uppercase tracking-widest text-right">Total Cash</div>
+            <div className="text-[10px] font-black text-slate-500 uppercase tracking-widest text-right">Action</div>
           </div>
 
           {loading ? (
@@ -397,14 +398,14 @@ export default function Collections() {
                   <div key={staff.staff_id}>
                     {/* Staff Row */}
                     <div
-                      className={`grid grid-cols-2 md:grid-cols-12 gap-3 px-5 md:px-8 py-5 md:py-6 cursor-pointer transition-all hover:bg-white/[0.02] items-center ${isExpanded ? 'bg-white/[0.03]' : ''}`}
+                      className={`grid grid-cols-2 md:min-w-[840px] md:grid-cols-[minmax(190px,2.2fr)_minmax(110px,1.2fr)_minmax(115px,1.3fr)_minmax(130px,1.5fr)_minmax(115px,1.3fr)_minmax(140px,1.5fr)] gap-4 px-5 md:px-6 lg:px-8 py-5 md:py-6 cursor-pointer transition-all hover:bg-white/[0.02] items-center ${isExpanded ? 'bg-white/[0.03]' : ''}`}
                       onClick={() => {
                         setExpandedStaff(isExpanded ? null : staff.staff_id);
                         setExpandedCenter(null);
                       }}
                     >
                       {/* Staff Info */}
-                      <div className="col-span-2 md:col-span-3 flex items-center gap-3">
+                      <div className="col-span-2 md:col-span-1 min-w-0 flex items-center gap-3">
                         <div className="w-11 h-11 bg-gradient-to-br from-indigo-600 to-purple-600 rounded-2xl flex items-center justify-center shrink-0 shadow-lg shadow-indigo-500/20">
                           <FaUserCircle className="text-white text-xl" />
                         </div>
@@ -421,8 +422,8 @@ export default function Collections() {
                       </div>
 
                       {/* Bills Count Today (Desktop) */}
-                      <div className="hidden md:flex md:col-span-2 flex-col items-center justify-center">
-                        <span className="inline-flex items-center gap-1.5 text-xs font-black text-white bg-white/5 border border-white/10 px-3 py-1.5 rounded-xl">
+                      <div className="hidden md:flex min-w-0 flex-col items-center justify-center">
+                        <span className="inline-flex items-center gap-1.5 text-xs font-black text-white bg-white/5 border border-white/10 px-3 py-1.5 rounded-xl whitespace-nowrap">
                           <FaReceipt className="text-indigo-400" size={11} />
                           {totalStaffBills} Bills
                         </span>
@@ -432,7 +433,7 @@ export default function Collections() {
                       </div>
 
                       {/* Regular Collected (Desktop) */}
-                      <div className="hidden md:flex md:col-span-2 flex-col items-end justify-center">
+                      <div className="hidden md:flex min-w-0 flex-col items-end justify-center">
                         <p className={`text-base font-black tracking-tight ${col.text}`}>₹{regCollected.toLocaleString()}</p>
                         <p className="text-[9px] text-slate-500 font-bold">
                           of ₹{(staff.target || 0).toLocaleString()} ({staff.efficiency}%)
@@ -440,7 +441,7 @@ export default function Collections() {
                       </div>
 
                       {/* OD + Penalty + Adv (Desktop) */}
-                      <div className="hidden md:flex md:col-span-2 flex-col items-end justify-center">
+                      <div className="hidden md:flex min-w-0 flex-col items-end justify-center">
                         <p className={`text-base font-black tracking-tight ${odEmi > 0 ? 'text-amber-400' : 'text-slate-600'}`}>
                           ₹{odEmi.toLocaleString()}
                         </p>
@@ -450,8 +451,8 @@ export default function Collections() {
                       </div>
 
                       {/* Total Cash (Desktop) */}
-                      <div className="hidden md:flex md:col-span-2 flex-col items-end justify-center">
-                        <p className="text-lg font-black text-white tracking-tight bg-indigo-500/10 border border-indigo-500/20 px-3 py-1 rounded-xl">
+                      <div className="hidden md:flex min-w-0 flex-col items-end justify-center">
+                        <p className="text-lg font-black text-white tracking-tight bg-indigo-500/10 border border-indigo-500/20 px-3 py-1 rounded-xl whitespace-nowrap">
                           ₹{totalCash.toLocaleString()}
                         </p>
                         <p className="text-[8px] text-indigo-300/70 font-bold uppercase tracking-wider mt-1">
@@ -505,21 +506,21 @@ export default function Collections() {
                       </div>
 
                       {/* Action (Desktop) */}
-                      <div className="hidden md:flex md:col-span-1 items-center justify-end gap-2">
+                      <div className="hidden md:flex min-w-0 items-center justify-end gap-2">
                         {hasPaid ? (
                           <button
                             disabled={receivingStaffId === staff.staff_id}
                             onClick={(e) => { e.stopPropagation(); handleAcceptStaff(staff); }}
-                            className="px-3 py-2 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-white rounded-xl text-[9px] font-black uppercase tracking-widest shadow-lg shadow-emerald-500/20 transition-all flex items-center gap-1"
+                            className="px-3 py-2 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-white rounded-xl text-[9px] font-black uppercase tracking-widest shadow-lg shadow-emerald-500/20 transition-all flex items-center gap-1 whitespace-nowrap shrink-0"
                           >
                             <FaCheckCircle size={9} /> {receivingStaffId === staff.staff_id ? '...' : 'Receive'}
                           </button>
                         ) : hasReceived ? (
-                          <span className="text-[9px] font-black uppercase px-2.5 py-1.5 rounded-lg border text-emerald-400 bg-emerald-500/10 border-emerald-500/20 flex items-center gap-1">
+                          <span className="text-[9px] font-black uppercase px-2.5 py-1.5 rounded-lg border text-emerald-400 bg-emerald-500/10 border-emerald-500/20 flex items-center gap-1 whitespace-nowrap shrink-0">
                             <FaCheckCircle size={9} /> Received
                           </span>
                         ) : (
-                          <span className="text-[9px] font-black uppercase px-2 py-1 rounded text-slate-500 bg-white/5 border border-white/10">
+                          <span className="text-[9px] font-black uppercase px-2.5 py-1.5 rounded-lg text-slate-500 bg-white/5 border border-white/10 whitespace-nowrap shrink-0">
                             Waiting
                           </span>
                         )}
@@ -736,6 +737,7 @@ export default function Collections() {
               })}
             </div>
           )}
+          </div>
         </div>
       </main>
     </div>

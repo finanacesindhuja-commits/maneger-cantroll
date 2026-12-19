@@ -357,9 +357,16 @@ export default function Savings() {
                       <td className="px-6 py-4">
                         <div className="font-bold text-emerald-300 text-xs">{m.scheme_name}</div>
                         <div className="text-[9px] text-slate-400 mt-0.5">₹890 EMI + ₹{m.saving_per_week} Saving = ₹{890 + m.saving_per_week}/wk</div>
-                        <span className="inline-block mt-1 px-2 py-0.5 rounded text-[8px] font-black uppercase bg-white/5 border border-white/10 text-slate-300">
-                          {m.status}
-                        </span>
+                        <div className="flex items-center gap-1.5 mt-1 flex-wrap">
+                          <span className="inline-block px-2 py-0.5 rounded text-[8px] font-black uppercase bg-white/5 border border-white/10 text-slate-300">
+                            {m.status}
+                          </span>
+                          {(m.is_foreclosed || m.status === 'CLOSED') && (
+                            <span className="inline-block px-2 py-0.5 rounded text-[8px] font-black uppercase bg-amber-500/15 border border-amber-500/30 text-amber-300">
+                              Force Closed • Future Saving Excluded
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="px-6 py-4 font-black text-amber-400">
                         ₹{m.stp_amount.toLocaleString('en-IN')}

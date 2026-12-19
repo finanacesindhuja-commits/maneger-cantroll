@@ -66,7 +66,10 @@ export default function BranchReceive() {
         body: JSON.stringify({
           staffId: group.staff_id,
           scheduledDate: group.scheduled_date,
-          managerId: staffId
+          managerId: staffId,
+          ...(Array.isArray(group.schedule_ids) && group.schedule_ids.length > 0
+            ? { scheduleIds: group.schedule_ids }
+            : {})
         })
       });
       const data = await res.json();
@@ -241,7 +244,7 @@ export default function BranchReceive() {
                       </div>
 
                       {/* Stats */}
-                      <div className="flex items-center gap-4 md:gap-6">
+                      <div className="flex items-center gap-4 md:gap-6 flex-wrap">
                         <div className="text-center">
                           <p className="text-[9px] text-slate-500 font-black uppercase mb-0.5">Collections</p>
                           <span className="flex items-center gap-1.5 text-sm font-black text-white bg-white/5 border border-white/10 px-3 py-1.5 rounded-xl">
@@ -249,6 +252,21 @@ export default function BranchReceive() {
                             {group.collections_count}
                           </span>
                         </div>
+                        {(group.regular_emi_collected > 0 || group.regular_saving_collected > 0 || group.foreclosure_collected > 0) && (
+                          <div className="hidden xl:flex items-center gap-2 text-[9px] font-black uppercase">
+                            <span className="px-2 py-1 rounded-lg bg-sky-500/10 border border-sky-500/20 text-sky-300">
+                              Reg EMI: ₹{(group.regular_emi_collected || 0).toLocaleString()}
+                            </span>
+                            <span className="px-2 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-300">
+                              Reg Saving: ₹{(group.regular_saving_collected || 0).toLocaleString()}
+                            </span>
+                            {group.foreclosure_collected > 0 && (
+                              <span className="px-2 py-1 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-300">
+                                Foreclosure (EMI Only): ₹{group.foreclosure_collected.toLocaleString()}
+                              </span>
+                            )}
+                          </div>
+                        )}
                         <div className="text-center">
                           <p className="text-[9px] text-slate-500 font-black uppercase mb-0.5">Cash Amount</p>
                           <p className="text-lg font-black text-emerald-400 tracking-tight">₹{group.total_collected.toLocaleString()}</p>
@@ -315,15 +333,37 @@ export default function BranchReceive() {
                               {/* Member List */}
                               <div className="divide-y divide-white/5">
                                 {center.members.map((m, idx) => (
-                                  <div key={idx} className="flex justify-between items-center px-4 py-2.5">
-                                    <div>
-                                      <p className="text-xs font-bold text-slate-300 uppercase tracking-tight">{m.member_name}</p>
-                                      <span className="text-[9px] font-black px-1.5 py-0.5 rounded text-emerald-400 bg-emerald-500/10 uppercase">
-                                        {m.status}
-                                      </span>
+                                  <div key={idx} className={`flex justify-between items-center gap-2 px-4 py-2.5 ${m.is_foreclosure ? 'bg-amber-500/5' : ''}`}>
+                                    <div className="min-w-0">
+                                      <div className="flex items-center gap-1.5 flex-wrap">
+                                        <p className="text-xs font-bold text-slate-300 uppercase tracking-tight">{m.member_name}</p>
+                                        {m.member_no && (
+                                          <span className="text-[9px] font-mono font-black text-amber-400 bg-amber-500/10 border border-amber-500/20 px-1.5 py-0.5 rounded">
+                                            {m.member_no}
+                                          </span>
+                                        )}
+                                      </div>
+                                      {m.is_foreclosure ? (
+                                        <div className="flex items-center gap-1.5 mt-1 flex-wrap">
+                                          <span className="text-[8px] font-black px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 uppercase">
+                                            FORCE CLOSED • {m.waiver_percentage || 0}% WAIVER • EMI ONLY (NO SAVING)
+                                          </span>
+                                          {m.foreclosed_weeks_count > 0 && (
+                                            <span className="text-[8px] font-bold text-slate-400">
+                                              {m.foreclosed_weeks_count} Wks Settled
+                                            </span>
+                                          )}
+                                        </div>
+                                      ) : (
+                                        <span className="text-[9px] font-black px-1.5 py-0.5 rounded text-emerald-400 bg-emerald-500/10 uppercase">
+                                          {m.status}
+                                        </span>
+                                      )}
                                     </div>
-                                    <div className="text-right">
-                                      <p className="text-xs font-black text-white">₹{m.collected_amount.toLocaleString()}</p>
+                                    <div className="text-right shrink-0">
+                                      <p className={`text-xs font-black ${m.is_foreclosure ? 'text-amber-300' : 'text-white'}`}>
+                                        ₹{m.collected_amount.toLocaleString()}
+                                      </p>
                                       {m.collected_amount !== m.amount && (
                                         <p className="text-[9px] text-slate-600 line-through">₹{m.amount.toLocaleString()}</p>
                                       )}

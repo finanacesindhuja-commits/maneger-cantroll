@@ -171,6 +171,653 @@ const getPenalty = (scheduledDate, scheduleStatus) => {
   return diffDays > 0 ? diffDays * 20 : 0;
 };
 
+// Shared Foreclosure & IST helpers
+const COLLECTION_API_URL = (process.env.COLLECTION_API_URL || 'https://calloction.onrender.com').replace(/\/$/, '');
+const FORECLOSURE_STORAGE_BUCKET = 'loan-foreclosures';
+const FORECLOSURE_STORAGE_FILE = 'records.json';
+
+const getIstDateStr = (d = new Date()) => {
+  const dt = d instanceof Date ? d : new Date(d);
+  if (Number.isNaN(dt.getTime())) return '';
+  return new Date(dt.getTime() + 330 * 60000).toISOString().split('T')[0];
+};
+
+const isMissingTableOrColError = (err) => {
+  const msg = String(err?.message || err || '');
+  return /relation|does not exist|schema cache|Could not find the table|column/i.test(msg);
+};
+
+const parseWaiverPctFromPlanName = (planName) => {
+  const match = String(planName || '').match(/(\d+(?:\.\d+)?)\s*%\s*waiver/i);
+  return match ? Number(match[1]) || 0 : 0;
+};
+
+const isForeclosedSchedule = (s, foreclosureByLoanId = null) => {
+  if (!s) return false;
+  if (String(s.plan_name || '').trim().toUpperCase().startsWith('FORECLOSED')) return true;
+  if (foreclosureByLoanId && s.loan_id != null) {
+    const fc = foreclosureByLoanId[String(s.loan_id)];
+    if (fc && Array.isArray(fc.foreclosed_week_numbers) && s.week_number != null) {
+      return fc.foreclosed_week_numbers.map(Number).includes(Number(s.week_number));
+    }
+  }
+  return false;
+};
+
+function parseWeekNumbers(val) {
+  if (Array.isArray(val)) return val.map(Number).filter(n => Number.isFinite(n)).sort((a, b) => a - b);
+  if (typeof val === 'string') {
+    try {
+      const parsed = JSON.parse(val);
+      if (Array.isArray(parsed)) return parsed.map(Number).filter(n => Number.isFinite(n)).sort((a, b) => a - b);
+    } catch (_) {
+      return [];
+    }
+  }
+  return [];
+}
+
+function normalizeForeclosureRecord(r = {}) {
+  const weekNums = parseWeekNumbers(r.foreclosed_week_numbers);
+  const remainingEmiGross = Number(r.remaining_emi_gross) || 0;
+  const excludedSavingAmount = Number(r.excluded_saving_amount) || 0;
+  const latePenaltyAmount = Number(r.late_penalty_amount) || 0;
+  const grossSettlementAmount = Number(r.gross_settlement_amount) || (remainingEmiGross + latePenaltyAmount);
+  const waiverPercentage = Number(r.waiver_percentage) || 0;
+  const waiverAmount = Number(r.waiver_amount) || 0;
+  const netSettlementPaid = Number(r.net_settlement_paid) || 0;
+  const existingSavingBalance = Number(r.existing_saving_balance) || 0;
+  const foreclosedAt = r.foreclosed_at || r.created_at || null;
+
+  return {
+    id: r.id || null,
+    loan_id: Number(r.loan_id) || null,
+    member_id: r.member_id ? Number(r.member_id) : null,
+    member_no: r.member_no || (r.member_id ? `LN-${r.member_id}` : r.loan_id ? `LN-${r.loan_id}` : null),
+    member_name: r.member_name || 'Unknown Member',
+    center_id: r.center_id ? Number(r.center_id) : null,
+    center_name: r.center_name || 'Unknown Center',
+    amount_sanctioned: Number(r.amount_sanctioned) || 0,
+    scheme_name: r.scheme_name || '',
+    is_saving_plan: Boolean(r.is_saving_plan) || String(r.scheme_name || '').toLowerCase().includes('saving'),
+    total_weeks: Number(r.total_weeks) || 0,
+    paid_weeks_before: Number(r.paid_weeks_before) || 0,
+    foreclosed_weeks_count: Number(r.foreclosed_weeks_count) || weekNums.length,
+    foreclosed_week_numbers: weekNums,
+    remaining_emi_gross: remainingEmiGross,
+    excluded_saving_amount: excludedSavingAmount,
+    late_penalty_amount: latePenaltyAmount,
+    gross_settlement_amount: grossSettlementAmount,
+    waiver_percentage: waiverPercentage,
+    waiver_amount: waiverAmount,
+    net_settlement_paid: netSettlementPaid,
+    existing_saving_balance: existingSavingBalance,
+    payment_mode: r.payment_mode || 'Cash',
+    remarks: r.remarks || null,
+    foreclosed_by_staff_id: r.foreclosed_by_staff_id || null,
+    foreclosed_by_name: r.foreclosed_by_name || null,
+    foreclosed_at: foreclosedAt,
+    foreclosed_date_ist: foreclosedAt ? getIstDateStr(new Date(foreclosedAt)) : null,
+    manager_status: String(r.manager_status || 'PENDING_VERIFICATION').toUpperCase(),
+    verified_by: r.verified_by || null,
+    verified_by_name: r.verified_by_name || null,
+    verified_at: r.verified_at || null,
+    manager_remarks: r.manager_remarks || null,
+    created_at: r.created_at || foreclosedAt || null
+  };
+}
+
+function buildForeclosuresSummary(records = []) {
+  const totalCount = records.length;
+  const pendingCount = records.filter(r => r.manager_status !== 'VERIFIED').length;
+  const verifiedCount = records.filter(r => r.manager_status === 'VERIFIED').length;
+  const totalEmiGross = records.reduce((s, r) => s + (Number(r.remaining_emi_gross) || 0), 0);
+  const totalExcludedSaving = records.reduce((s, r) => s + (Number(r.excluded_saving_amount) || 0), 0);
+  const totalLatePenalty = records.reduce((s, r) => s + (Number(r.late_penalty_amount) || 0), 0);
+  const totalGrossSettlement = records.reduce((s, r) => s + (Number(r.gross_settlement_amount) || 0), 0);
+  const totalWaiverAmount = records.reduce((s, r) => s + (Number(r.waiver_amount) || 0), 0);
+  const totalNetCollected = records.reduce((s, r) => s + (Number(r.net_settlement_paid) || 0), 0);
+  const totalExistingSavingBalance = records.reduce((s, r) => s + (Number(r.existing_saving_balance) || 0), 0);
+  const waivedRecords = records.filter(r => (Number(r.waiver_percentage) || 0) > 0);
+  const avgWaiverPercentage = totalCount > 0
+    ? Number((records.reduce((s, r) => s + (Number(r.waiver_percentage) || 0), 0) / totalCount).toFixed(1))
+    : 0;
+
+  return {
+    totalCount,
+    pendingCount,
+    verifiedCount,
+    waivedCount: waivedRecords.length,
+    totalEmiGross,
+    totalExcludedSaving,
+    totalLatePenalty,
+    totalGrossSettlement,
+    totalWaiverAmount,
+    avgWaiverPercentage,
+    totalNetCollected,
+    totalExistingSavingBalance
+  };
+}
+
+async function readForeclosuresFromStorage() {
+  try {
+    const { data, error } = await supabase.storage
+      .from(FORECLOSURE_STORAGE_BUCKET)
+      .download(FORECLOSURE_STORAGE_FILE);
+    if (error || !data) return [];
+    const rawText = await data.text();
+    const parsed = JSON.parse(rawText);
+    if (Array.isArray(parsed)) return parsed;
+    if (Array.isArray(parsed?.records)) return parsed.records;
+    return [];
+  } catch (err) {
+    console.warn('Storage foreclosure read skipped:', err.message);
+    return [];
+  }
+}
+
+async function writeForeclosuresToStorage(records) {
+  try {
+    const payload = JSON.stringify(records, null, 2);
+    const { error } = await supabase.storage
+      .from(FORECLOSURE_STORAGE_BUCKET)
+      .upload(FORECLOSURE_STORAGE_FILE, Buffer.from(payload, 'utf8'), {
+        upsert: true,
+        contentType: 'application/json'
+      });
+    if (error) {
+      console.warn('Storage foreclosure write warning:', error.message);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.warn('Storage foreclosure write error:', err.message);
+    return false;
+  }
+}
+
+function toTableRowPayload(r) {
+  const n = normalizeForeclosureRecord(r);
+  return {
+    loan_id: n.loan_id,
+    member_id: n.member_id,
+    member_no: n.member_no,
+    member_name: n.member_name,
+    center_id: n.center_id,
+    center_name: n.center_name,
+    amount_sanctioned: n.amount_sanctioned,
+    scheme_name: n.scheme_name,
+    is_saving_plan: n.is_saving_plan,
+    total_weeks: n.total_weeks,
+    paid_weeks_before: n.paid_weeks_before,
+    foreclosed_weeks_count: n.foreclosed_weeks_count,
+    foreclosed_week_numbers: n.foreclosed_week_numbers,
+    remaining_emi_gross: n.remaining_emi_gross,
+    excluded_saving_amount: n.excluded_saving_amount,
+    late_penalty_amount: n.late_penalty_amount,
+    gross_settlement_amount: n.gross_settlement_amount,
+    waiver_percentage: n.waiver_percentage,
+    waiver_amount: n.waiver_amount,
+    net_settlement_paid: n.net_settlement_paid,
+    existing_saving_balance: n.existing_saving_balance,
+    payment_mode: n.payment_mode,
+    remarks: n.remarks,
+    foreclosed_by_staff_id: n.foreclosed_by_staff_id,
+    foreclosed_by_name: n.foreclosed_by_name,
+    foreclosed_at: n.foreclosed_at || new Date().toISOString(),
+    manager_status: n.manager_status,
+    verified_by: n.verified_by,
+    verified_by_name: n.verified_by_name,
+    verified_at: n.verified_at,
+    manager_remarks: n.manager_remarks,
+    created_at: n.created_at || n.foreclosed_at || new Date().toISOString()
+  };
+}
+
+async function fetchForeclosuresFromCollectionApi() {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const res = await fetch(`${COLLECTION_API_URL}/api/foreclosures`, { signal: controller.signal });
+    clearTimeout(timer);
+    if (!res.ok) return [];
+    const data = await res.json();
+    if (Array.isArray(data)) return data;
+    if (Array.isArray(data?.records)) return data.records;
+    return [];
+  } catch (err) {
+    console.warn('Collection Control foreclosures API fallback failed:', err.message);
+    return [];
+  }
+}
+
+async function reconstructForeclosuresFromSchedules() {
+  try {
+    const { data: schRows, error } = await supabase
+      .from('collection_schedules')
+      .select('id, loan_id, member_id, member_name, center_id, center_name, week_number, amount, emi_amount, saving_amount, collected_amount, plan_name, status, approved_at, approved_by')
+      .ilike('plan_name', 'FORECLOSED%');
+    if (error || !schRows || schRows.length === 0) return [];
+
+    const loanIds = [...new Set(schRows.map(s => s.loan_id).filter(Boolean))];
+    const [loansRes, allLoanSchRes] = await Promise.all([
+      loanIds.length > 0
+        ? supabase.from('loans').select('id, member_id, member_name, center_id, center_name, amount_sanctioned, scheme_name, is_saving_plan, total_saving').in('id', loanIds)
+        : Promise.resolve({ data: [] }),
+      loanIds.length > 0
+        ? supabase.from('collection_schedules').select('id, loan_id, week_number, status, plan_name').in('loan_id', loanIds)
+        : Promise.resolve({ data: [] })
+    ]);
+
+    const loanMap = {};
+    (loansRes.data || []).forEach(l => { loanMap[String(l.id)] = l; });
+    const allByLoan = {};
+    (allLoanSchRes.data || []).forEach(s => {
+      const k = String(s.loan_id);
+      if (!allByLoan[k]) allByLoan[k] = [];
+      allByLoan[k].push(s);
+    });
+
+    const grouped = {};
+    schRows.forEach(s => {
+      const key = String(s.loan_id || `${s.member_id}_${s.center_id}`);
+      if (!grouped[key]) grouped[key] = [];
+      grouped[key].push(s);
+    });
+
+    return Object.entries(grouped).map(([key, rows]) => {
+      rows.sort((a, b) => (a.week_number || 0) - (b.week_number || 0));
+      const first = rows[0];
+      const loan = first.loan_id ? loanMap[String(first.loan_id)] : null;
+      const allRows = first.loan_id ? (allByLoan[String(first.loan_id)] || rows) : rows;
+      const netPaid = rows.reduce((sum, r) => sum + (Number(r.collected_amount) || 0), 0);
+      const waiverPct = parseWaiverPctFromPlanName(first.plan_name);
+      const isSaving = Boolean(loan?.is_saving_plan) || String(loan?.scheme_name || '').toLowerCase().includes('saving');
+      const allReceived = rows.every(r => r.status === 'Received');
+      const paidBefore = allRows.filter(r => r.status === 'Received' && !String(r.plan_name || '').toUpperCase().startsWith('FORECLOSED')).length;
+
+      return normalizeForeclosureRecord({
+        loan_id: first.loan_id || Number(key),
+        member_id: loan?.member_id || first.member_id,
+        member_name: loan?.member_name || first.member_name,
+        center_id: loan?.center_id || first.center_id,
+        center_name: loan?.center_name || first.center_name,
+        amount_sanctioned: Number(loan?.amount_sanctioned) || 0,
+        scheme_name: loan?.scheme_name || first.plan_name,
+        is_saving_plan: isSaving,
+        total_weeks: allRows.length,
+        paid_weeks_before: paidBefore,
+        foreclosed_weeks_count: rows.length,
+        foreclosed_week_numbers: rows.map(r => r.week_number).filter(n => n != null),
+        remaining_emi_gross: waiverPct > 0 && waiverPct < 100 ? Math.round(netPaid / (1 - waiverPct / 100)) : netPaid,
+        excluded_saving_amount: 0,
+        late_penalty_amount: 0,
+        waiver_percentage: waiverPct,
+        waiver_amount: waiverPct > 0 && waiverPct < 100 ? Math.max(0, Math.round(netPaid / (1 - waiverPct / 100)) - netPaid) : 0,
+        net_settlement_paid: netPaid,
+        existing_saving_balance: Number(loan?.total_saving) || 0,
+        foreclosed_at: first.approved_at || null,
+        manager_status: allReceived ? 'VERIFIED' : 'PENDING_VERIFICATION',
+        verified_by: allReceived ? (first.approved_by || 'Manager') : null
+      });
+    });
+  } catch (err) {
+    console.warn('Reconstruct foreclosures fallback error:', err.message);
+    return [];
+  }
+}
+
+async function fetchForeclosuresData({ syncIfTableExists = true } = {}) {
+  let tableExists = true;
+  let source = 'supabase_table';
+  let rawRecords = [];
+
+  const { data: tableRows, error: tableErr } = await supabase
+    .from('loan_foreclosures')
+    .select('*')
+    .order('foreclosed_at', { ascending: false });
+
+  if (tableErr) {
+    if (isMissingTableOrColError(tableErr)) {
+      tableExists = false;
+    } else {
+      console.warn('loan_foreclosures query warning:', tableErr.message);
+    }
+  } else if (Array.isArray(tableRows) && tableRows.length > 0) {
+    rawRecords = tableRows;
+  }
+
+  // Fallback chain if table missing OR empty
+  if (!tableExists || rawRecords.length === 0) {
+    const apiRecords = await fetchForeclosuresFromCollectionApi();
+    if (apiRecords.length > 0) {
+      rawRecords = apiRecords;
+      source = 'collection_api';
+    } else {
+      const storageRecords = await readForeclosuresFromStorage();
+      if (storageRecords.length > 0) {
+        rawRecords = storageRecords;
+        source = 'supabase_storage';
+      } else {
+        const reconstructed = await reconstructForeclosuresFromSchedules();
+        if (reconstructed.length > 0) {
+          rawRecords = reconstructed;
+          source = 'collection_schedules';
+        }
+      }
+    }
+
+    // Auto-sync into public.loan_foreclosures once SQL table exists and was empty
+    if (syncIfTableExists && tableExists && rawRecords.length > 0 && source !== 'supabase_table') {
+      try {
+        const upsertRows = rawRecords
+          .map(toTableRowPayload)
+          .filter(r => r.loan_id);
+        if (upsertRows.length > 0) {
+          const { error: syncErr } = await supabase
+            .from('loan_foreclosures')
+            .upsert(upsertRows, { onConflict: 'loan_id' });
+          if (syncErr) {
+            console.warn('Auto-sync into loan_foreclosures skipped:', syncErr.message);
+          } else {
+            source = 'supabase_table_synced';
+          }
+        }
+      } catch (syncEx) {
+        console.warn('Auto-sync exception:', syncEx.message);
+      }
+    }
+  }
+
+  const normalized = rawRecords.map(normalizeForeclosureRecord);
+  if (normalized.length === 0) {
+    return {
+      records: [],
+      summary: buildForeclosuresSummary([]),
+      sqlReady: tableExists,
+      source
+    };
+  }
+
+  // Enrich with center branch, staff names, member_no, and live schedule verification state
+  const loanIds = [...new Set(normalized.map(r => r.loan_id).filter(Boolean))];
+  const memberIds = [...new Set(normalized.map(r => r.member_id).filter(Boolean))];
+  const centerIds = [...new Set(normalized.map(r => r.center_id).filter(Boolean))];
+
+  const [centersRes, staffRes, membersRes, schRes] = await Promise.all([
+    centerIds.length > 0 ? supabase.from('centers').select('id, name, staff_id').in('id', centerIds) : Promise.resolve({ data: [] }),
+    supabase.from('staff').select('staff_id, name, branch'),
+    memberIds.length > 0 ? supabase.from('members').select('id, member_no').in('id', memberIds) : Promise.resolve({ data: [] }),
+    loanIds.length > 0
+      ? supabase.from('collection_schedules').select('id, loan_id, status, plan_name').in('loan_id', loanIds).ilike('plan_name', 'FORECLOSED%')
+      : Promise.resolve({ data: [] })
+  ]);
+
+  const centerMap = {};
+  (centersRes.data || []).forEach(c => { centerMap[String(c.id)] = c; });
+
+  const staffMap = {};
+  (staffRes.data || []).forEach(st => {
+    if (st.staff_id) staffMap[String(st.staff_id).trim().toUpperCase()] = st;
+  });
+
+  const memberNoMap = {};
+  (membersRes.data || []).forEach(m => {
+    if (m.id && m.member_no) memberNoMap[String(m.id)] = m.member_no;
+  });
+
+  const schByLoan = {};
+  (schRes.data || []).forEach(s => {
+    const k = String(s.loan_id);
+    if (!schByLoan[k]) schByLoan[k] = [];
+    schByLoan[k].push(s);
+  });
+
+  const enriched = normalized.map(r => {
+    const center = r.center_id ? centerMap[String(r.center_id)] : null;
+    const staffIdKey = String(r.foreclosed_by_staff_id || center?.staff_id || '').trim().toUpperCase();
+    const staffInfo = staffIdKey ? staffMap[staffIdKey] : null;
+    const loanSchs = r.loan_id ? (schByLoan[String(r.loan_id)] || []) : [];
+    const paidSchCount = loanSchs.filter(s => s.status === 'Paid' || s.status === 'Partial').length;
+    const receivedSchCount = loanSchs.filter(s => s.status === 'Received').length;
+    const effectiveStatus = (loanSchs.length > 0 && paidSchCount === 0 && receivedSchCount > 0)
+      ? 'VERIFIED'
+      : r.manager_status;
+
+    return {
+      ...r,
+      center_name: r.center_name || center?.name || 'Unknown Center',
+      branch: staffInfo?.branch || 'N/A',
+      foreclosed_by_staff_id: r.foreclosed_by_staff_id || center?.staff_id || null,
+      foreclosed_by_name: r.foreclosed_by_name || staffInfo?.name || null,
+      member_no: (r.member_id && memberNoMap[String(r.member_id)]) || r.member_no,
+      manager_status: effectiveStatus,
+      schedule_ids: loanSchs.map(s => s.id),
+      pending_schedules_count: paidSchCount,
+      received_schedules_count: receivedSchCount
+    };
+  });
+
+  enriched.sort((a, b) => String(b.foreclosed_at || '').localeCompare(String(a.foreclosed_at || '')));
+
+  return {
+    records: enriched,
+    summary: buildForeclosuresSummary(enriched),
+    sqlReady: tableExists,
+    source
+  };
+}
+
+async function syncForeclosureVerifyState(loanIds, { verifiedBy, verifiedByName, managerRemarks }) {
+  const uniqueLoanIds = [...new Set((loanIds || []).map(Number).filter(n => Number.isFinite(n) && n > 0))];
+  if (uniqueLoanIds.length === 0) return;
+
+  const nowIso = new Date().toISOString();
+  let resolvedVerifierName = verifiedByName || null;
+  if (!resolvedVerifierName && verifiedBy) {
+    try {
+      const { data: st } = await supabase
+        .from('staff')
+        .select('name')
+        .ilike('staff_id', String(verifiedBy).trim())
+        .maybeSingle();
+      if (st?.name) resolvedVerifierName = st.name;
+    } catch (_) {}
+  }
+
+  // 1. Update public.loan_foreclosures if table exists
+  try {
+    const { error } = await supabase
+      .from('loan_foreclosures')
+      .update({
+        manager_status: 'VERIFIED',
+        verified_by: verifiedBy || 'Manager',
+        verified_by_name: resolvedVerifierName || verifiedBy || 'Manager',
+        verified_at: nowIso,
+        ...(managerRemarks !== undefined ? { manager_remarks: managerRemarks } : {})
+      })
+      .in('loan_id', uniqueLoanIds);
+    if (error && !isMissingTableOrColError(error)) {
+      console.warn('loan_foreclosures verify update warning:', error.message);
+    }
+  } catch (err) {
+    console.warn('loan_foreclosures verify update skipped:', err.message);
+  }
+
+  // 2. Update Storage records.json
+  try {
+    const storageRecords = await readForeclosuresFromStorage();
+    if (storageRecords.length > 0) {
+      let modified = false;
+      const loanIdSet = new Set(uniqueLoanIds.map(String));
+      const updatedStorage = storageRecords.map(rec => {
+        if (!loanIdSet.has(String(rec.loan_id))) return rec;
+        modified = true;
+        return {
+          ...rec,
+          manager_status: 'VERIFIED',
+          verified_by: verifiedBy || 'Manager',
+          verified_by_name: resolvedVerifierName || verifiedBy || 'Manager',
+          verified_at: nowIso,
+          manager_remarks: managerRemarks !== undefined ? managerRemarks : (rec.manager_remarks || null)
+        };
+      });
+      if (modified) {
+        await writeForeclosuresToStorage(updatedStorage);
+      }
+    }
+  } catch (err) {
+    console.warn('Storage verify sync skipped:', err.message);
+  }
+}
+
+// Foreclosures API: Fetch all force closures with Supabase table + Collection API + Storage fallback
+app.get('/api/foreclosures', cacheMiddleware(10), async (req, res) => {
+  try {
+    const data = await coalesceRequest('foreclosures', () => fetchForeclosuresData({ syncIfTableExists: true }));
+    res.json(data);
+  } catch (error) {
+    console.error('Foreclosures fetch error:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Verify & Approve a Force Closure: updates loan_foreclosures, storage records.json, Collection API, and foreclosed schedules (Paid -> Received, NO savings credit)
+app.post('/api/foreclosures/:loanId/verify', async (req, res) => {
+  const loanId = Number(req.params.loanId);
+  if (!Number.isFinite(loanId) || loanId <= 0) {
+    return res.status(400).json({ error: 'Valid loanId is required.' });
+  }
+
+  const { verifiedBy, verifiedByName, managerRemarks } = req.body || {};
+  const nowIso = new Date().toISOString();
+
+  try {
+    let resolvedVerifierName = verifiedByName || null;
+    if (!resolvedVerifierName && verifiedBy) {
+      const { data: st } = await supabase
+        .from('staff')
+        .select('name')
+        .ilike('staff_id', String(verifiedBy).trim())
+        .maybeSingle();
+      if (st?.name) resolvedVerifierName = st.name;
+    }
+
+    // 1. Best-effort forward to Collection Control API if online & available
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      await fetch(`${COLLECTION_API_URL}/api/foreclosures/${loanId}/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          verifiedBy: verifiedBy || 'Manager',
+          verifiedByName: resolvedVerifierName || verifiedBy || 'Manager',
+          managerRemarks: managerRemarks || null
+        }),
+        signal: controller.signal
+      });
+      clearTimeout(timer);
+    } catch (apiErr) {
+      console.warn('Collection API verify forward skipped:', apiErr.message);
+    }
+
+    // 2. Load current foreclosure record so we have foreclosed_week_numbers & full metadata
+    const { records } = await fetchForeclosuresData({ syncIfTableExists: true });
+    const existingRecord = records.find(r => Number(r.loan_id) === loanId) || null;
+    const fcByLoanMap = existingRecord ? { [String(loanId)]: existingRecord } : null;
+
+    // 3. Ensure public.loan_foreclosures table (if exists) is updated or upserted as VERIFIED
+    try {
+      const { data: existingRow, error: selErr } = await supabase
+        .from('loan_foreclosures')
+        .select('id')
+        .eq('loan_id', loanId)
+        .maybeSingle();
+
+      if (!selErr) {
+        if (existingRow) {
+          await supabase
+            .from('loan_foreclosures')
+            .update({
+              manager_status: 'VERIFIED',
+              verified_by: verifiedBy || 'Manager',
+              verified_by_name: resolvedVerifierName || verifiedBy || 'Manager',
+              verified_at: nowIso,
+              manager_remarks: managerRemarks || null
+            })
+            .eq('loan_id', loanId);
+        } else if (existingRecord) {
+          await supabase
+            .from('loan_foreclosures')
+            .upsert([toTableRowPayload({
+              ...existingRecord,
+              manager_status: 'VERIFIED',
+              verified_by: verifiedBy || 'Manager',
+              verified_by_name: resolvedVerifierName || verifiedBy || 'Manager',
+              verified_at: nowIso,
+              manager_remarks: managerRemarks || null
+            })], { onConflict: 'loan_id' });
+        }
+      }
+    } catch (tblErr) {
+      console.warn('loan_foreclosures verify DB step skipped:', tblErr.message);
+    }
+
+    // 4. Sync Supabase Storage records.json
+    await syncForeclosureVerifyState([loanId], {
+      verifiedBy: verifiedBy || 'Manager',
+      verifiedByName: resolvedVerifierName || verifiedBy || 'Manager',
+      managerRemarks: managerRemarks || null
+    });
+
+    // 5. Mark matching foreclosed collection_schedules rows Paid/Partial -> Received WITHOUT crediting WEEKLY_SAVING
+    let updatedSchedulesCount = 0;
+    const { data: loanSchedules, error: schFetchErr } = await supabase
+      .from('collection_schedules')
+      .select('id, loan_id, week_number, status, plan_name, approved_at')
+      .eq('loan_id', loanId)
+      .in('status', ['Paid', 'Partial']);
+
+    if (schFetchErr) throw schFetchErr;
+
+    const matchingForeclosedRows = (loanSchedules || []).filter(s => isForeclosedSchedule(s, fcByLoanMap));
+    const withTsIds = matchingForeclosedRows.filter(s => s.approved_at).map(s => s.id);
+    const withoutTsIds = matchingForeclosedRows.filter(s => !s.approved_at).map(s => s.id);
+
+    if (withTsIds.length > 0) {
+      const { error: updErr1 } = await supabase
+        .from('collection_schedules')
+        .update({ status: 'Received', approved_by: verifiedBy || 'Manager' })
+        .in('id', withTsIds);
+      if (updErr1) throw updErr1;
+      updatedSchedulesCount += withTsIds.length;
+    }
+
+    if (withoutTsIds.length > 0) {
+      const { error: updErr2 } = await supabase
+        .from('collection_schedules')
+        .update({ status: 'Received', approved_by: verifiedBy || 'Manager', approved_at: nowIso })
+        .in('id', withoutTsIds);
+      if (updErr2) throw updErr2;
+      updatedSchedulesCount += withoutTsIds.length;
+    }
+
+    flushCache();
+    const refreshed = await fetchForeclosuresData({ syncIfTableExists: false });
+    const updatedRecord = refreshed.records.find(r => Number(r.loan_id) === loanId) || existingRecord;
+
+    res.json({
+      message: 'Force closure verified & approved successfully',
+      updatedSchedulesCount,
+      record: updatedRecord
+    });
+  } catch (error) {
+    console.error('Foreclosure verify error:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
 // Fetch stats for the dashboard and sidebar indicators
 app.get('/api/stats', cacheMiddleware(10), async (req, res) => {
   try {
@@ -180,80 +827,77 @@ app.get('/api/stats', cacheMiddleware(10), async (req, res) => {
       startOfMonth.setHours(0, 0, 0, 0);
       const today = new Date().toISOString().split('T')[0];
 
-      const [loansRes, pdRes, schedulesRes] = await Promise.all([
-        supabase.from('loans').select('center_id, member_id, status, amount_sanctioned, credited_at, disbursement_app_status'),
-        supabase.from('pd_verifications').select('member_id').or('status.ilike.APPROVED,pd_verified.eq.true'),
-        supabase.from('collection_schedules').select('center_id, amount, collected_amount, status, scheduled_date')
+      const [loansRes, schedulesRes, foreclosuresData] = await Promise.all([
+        supabase.from('loans').select('status, amount_sanctioned, credited_at'),
+        (async () => {
+          let r = await supabase.from('collection_schedules').select('center_id, loan_id, week_number, amount, collected_amount, saving_amount, plan_name, status, scheduled_date');
+          if (r.error && isMissingTableOrColError(r.error)) {
+            r = await supabase.from('collection_schedules').select('center_id, amount, collected_amount, status, scheduled_date');
+          }
+          return r;
+        })(),
+        fetchForeclosuresData({ syncIfTableExists: false }).catch(() => ({ records: [], summary: { totalCount: 0, pendingCount: 0 } }))
       ]);
 
       if (loansRes.error) throw loansRes.error;
-      if (pdRes.error) throw pdRes.error;
       if (schedulesRes.error) throw schedulesRes.error;
 
       const allLoans = loansRes.data || [];
-      const pdData = pdRes.data || [];
       const allSchedules = schedulesRes.data || [];
+      const foreclosureRecords = foreclosuresData.records || [];
+      const foreclosureByLoanId = {};
+      foreclosureRecords.forEach(fc => {
+        if (fc.loan_id) foreclosureByLoanId[String(fc.loan_id)] = fc;
+      });
 
       // Filter and compute in memory
       const creditedLoans = allLoans.filter(l => 
-        ['CREDITED', 'DISBURSED', 'COMPLETED', 'ARCHIVED'].includes(l.status) && 
+        ['CREDITED', 'DISBURSED', 'COMPLETED', 'ARCHIVED', 'CLOSED'].includes(l.status) && 
         l.credited_at >= startOfMonth.toISOString()
       );
-      const pendingLoans = allLoans.filter(l => 
-        l.disbursement_app_status === 'READY' && 
-        l.status !== 'CREDITED' && 
-        l.status !== 'COMPLETED'
-      );
-      const readyForPdLoansRaw = allLoans.filter(l => l.status === 'READY FOR PD' || l.status === 'VERIFIED');
-      const psLoans = allLoans.filter(l => l.status === 'APPROVED');
-      const crLoans = allLoans.filter(l => l.status === 'CREDITED');
-
       const totalCredited = creditedLoans.reduce((sum, l) => sum + (Number(l.amount_sanctioned) || 0), 0);
-      const pendingDisbursement = pendingLoans.reduce((sum, l) => sum + (Number(l.amount_sanctioned) || 0), 0);
 
-      const approvedMemberIds = new Set(pdData.map(pd => String(pd.member_id)).filter(Boolean));
-
-      // Include both READY FOR PD and VERIFIED loans as ready for sanction
-      const readyLoans = readyForPdLoansRaw.filter(l => approvedMemberIds.has(String(l.member_id)) || l.status === 'VERIFIED');
-      const readyForPdLoansCount = readyLoans.length;
-      const readyForPdCenterIds = readyLoans.map(l => l.center_id);
-
-      const approvedMemberCount = psLoans.length;
-      const memberCount = approvedMemberCount + readyForPdLoansCount;
-
-      const pendingSanctionCenters = [...new Set([...psLoans.map(l => l.center_id), ...readyForPdCenterIds].filter(Boolean))].length;
-
-      const scheduledCenterIds = new Set(allSchedules.map(s => s.center_id).filter(Boolean));
-      const pendingScheduleCenters = [...new Set(crLoans.map(l => l.center_id).filter(Boolean))]
-        .filter(id => !scheduledCenterIds.has(id)).length;
-
-      const pendingCollectionCount = allSchedules.filter(s => s.status !== 'Received' && s.scheduled_date === today).length;
-      const missingAmount = allSchedules.filter(s => s.status !== 'Received' && s.scheduled_date <= today)
+      const nonForeclosedSchedules = allSchedules.filter(s => !isForeclosedSchedule(s, foreclosureByLoanId));
+      const pendingCollectionCount = nonForeclosedSchedules.filter(s => s.status !== 'Received' && s.status !== 'Paid' && s.scheduled_date === today).length;
+      const missingAmount = nonForeclosedSchedules.filter(s => s.status !== 'Received' && s.scheduled_date <= today)
         .reduce((sum, s) => {
           const penalty = getPenalty(s.scheduled_date, s.status);
           const due = Math.max(0, (Number(s.amount) || 0) + penalty - (Number(s.collected_amount) || 0));
           return sum + due;
         }, 0);
-      const unpaidAmount = allSchedules.filter(s => s.status !== 'Received' && s.status !== 'Paid' && s.scheduled_date <= today)
+      const unpaidAmount = nonForeclosedSchedules.filter(s => s.status !== 'Received' && s.status !== 'Paid' && s.scheduled_date <= today)
         .reduce((sum, s) => {
           const due = Math.max(0, (Number(s.amount) || 0) - (Number(s.collected_amount) || 0));
           return sum + due;
         }, 0);
-      const pendingReceiptCount = allSchedules.filter(s => s.status === 'Paid').length;
-      const pendingReceiptAmount = allSchedules.filter(s => s.status === 'Paid')
+
+      const paidSchedules = allSchedules.filter(s => s.status === 'Paid');
+      const paidRegularCount = paidSchedules.filter(s => !isForeclosedSchedule(s, foreclosureByLoanId)).length;
+      const paidForeclosedLoanIds = new Set(
+        paidSchedules
+          .filter(s => isForeclosedSchedule(s, foreclosureByLoanId))
+          .map(s => String(s.loan_id || s.center_id))
+      );
+      const pendingReceiptCount = paidRegularCount + paidForeclosedLoanIds.size;
+      const pendingReceiptAmount = paidSchedules
         .reduce((sum, s) => sum + (Number(s.collected_amount) || Number(s.amount) || 0), 0);
+
+      const pendingForeclosureCount = foreclosuresData.summary?.pendingCount ?? foreclosureRecords.filter(r => r.manager_status !== 'VERIFIED').length;
+      const totalForeclosuresCount = foreclosuresData.summary?.totalCount ?? foreclosureRecords.length;
+      const pendingForeclosureAmount = foreclosureRecords
+        .filter(r => r.manager_status !== 'VERIFIED')
+        .reduce((sum, r) => sum + (Number(r.net_settlement_paid) || 0), 0);
 
       return {
         totalDisbursed: totalCredited,
-        pendingDisbursement: pendingDisbursement,
-        totalApprovedMembers: memberCount || 0,
-        pendingSanctionCount: pendingSanctionCenters,
-        pendingScheduleCount: pendingScheduleCenters,
         pendingCollectionCount: pendingCollectionCount || 0,
         missingAmount: missingAmount,
         unpaidAmount: unpaidAmount,
         pendingReceiptCount: pendingReceiptCount || 0,
-        pendingReceiptAmount: pendingReceiptAmount || 0
+        pendingReceiptAmount: pendingReceiptAmount || 0,
+        pendingForeclosureCount,
+        pendingForeclosureAmount,
+        totalForeclosuresCount
       };
     });
 
@@ -405,336 +1049,6 @@ app.get('/api/centers', cacheMiddleware(10), async (req, res) => {
 });
 
 
-// New Endpoint: Track all sanctioned centers and their disbursement status
-app.get('/api/loans/track-disbursement', cacheMiddleware(10), async (req, res) => {
-  try {
-    // 1. Fetch PD verifications that are approved
-    const { data: pdData } = await supabase
-      .from('pd_verifications')
-      .select('member_id')
-      .or('status.ilike.APPROVED,pd_verified.eq.true');
-    const approvedMemberIds = new Set((pdData || []).map(pd => String(pd.member_id)).filter(Boolean));
-
-    // 2. Fetch loans in 'APPROVED', 'READY FOR PD', 'SANCTIONED', or 'CREDITED' state
-    const { data, error } = await supabase
-      .from('loans')
-      .select('center_id, status, amount_sanctioned, member_id, scheme_name, disbursement_app_status')
-      .in('status', ['APPROVED', 'READY FOR PD', 'SANCTIONED', 'CREDITED']);
-
-    if (error) throw error;
-
-    // Filter out 'READY FOR PD' loans that are not approved by PD verification
-    const filteredLoans = (data || []).filter(l => {
-      if (l.status === 'READY FOR PD') {
-        return approvedMemberIds.has(String(l.member_id));
-      }
-      return true;
-    });
-
-    // Group by center
-    const centerGroups = filteredLoans.reduce((acc, l) => {
-      const cid = l.center_id;
-      if (!cid) return acc;
-
-      if (!acc[cid]) {
-        acc[cid] = {
-          centerId: cid,
-          totalAmount: 0,
-          status: 'Stored',
-          members: 0,
-          scheme: l.scheme_name || 'N/A',
-          dbStatus: l.disbursement_app_status
-        };
-      }
-      acc[cid].members += 1;
-
-      // Determine display status based on database columns
-      let currentStatus = 'Stored';
-      if (l.status === 'APPROVED' || l.status === 'READY FOR PD') {
-        currentStatus = 'Pending Sanction';
-      } else if (l.status === 'DISBURSED') {
-        currentStatus = 'Active & Scheduled';
-      } else if (l.status === 'CREDITED') {
-        currentStatus = 'Credited';
-      } else if (l.disbursement_app_status === 'READY') {
-        currentStatus = 'Sent (Waiting Credit)';
-      } else {
-        currentStatus = 'Stored';
-      }
-
-      // Priority ordering for center status (display most urgent state)
-      const statusPriority = {
-        'Pending Sanction': 4,
-        'Stored': 3,
-        'Sent (Waiting Credit)': 2,
-        'Credited': 1,
-        'Active & Scheduled': 0
-      };
-
-      if (!acc[cid].currentStatusPriority || statusPriority[currentStatus] > acc[cid].currentStatusPriority) {
-        acc[cid].status = currentStatus;
-        acc[cid].currentStatusPriority = statusPriority[currentStatus];
-      }
-
-      // Accumulate the amount sanctioned (for APPROVED/READY FOR PD, this is null/0)
-      acc[cid].totalAmount += (Number(l.amount_sanctioned) || 0);
-
-      // Map scheme name
-      if (acc[cid].status === 'Pending Sanction') {
-        acc[cid].scheme = 'Waiting Sanction';
-      } else if (l.scheme_name) {
-        acc[cid].scheme = l.scheme_name;
-      }
-
-      return acc;
-    }, {});
-
-    if (Object.keys(centerGroups).length === 0) {
-      return res.json([]);
-    }
-
-    // Fetch center mapping to get staff_id, then staff to get branch
-    const { data: centerDetails } = await supabase
-      .from('centers')
-      .select('id, name, staff_id')
-      .in('id', Object.keys(centerGroups));
-
-    const { data: staffList } = await supabase
-      .from('staff')
-      .select('staff_id, branch');
-
-    const staffBranchMap = {};
-    if (staffList) staffList.forEach(s => staffBranchMap[s.staff_id] = s.branch);
-
-    const result = Object.values(centerGroups).map(g => {
-      const center = centerDetails?.find(cn => cn.id === g.centerId);
-      return {
-        ...g,
-        centerName: center?.name || 'Unknown',
-        branch: staffBranchMap[center?.staff_id] || 'N/A'
-      };
-    });
-
-    res.json(result);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// Fetch the sanctioned amount for a center (from the latest credited loan)
-app.get('/api/centers/:id/sanctioned-amount', async (req, res) => {
-  const { id } = req.params;
-  try {
-    const { data, error } = await supabase
-      .from('loans')
-      .select('amount_sanctioned')
-      .eq('center_id', id)
-      .eq('disbursement_status', 'CREDITED')
-      .order('credited_at', { ascending: false })
-      .limit(1)
-      .single();
-
-    if (error) throw error;
-    res.json({ amount: data?.amount_sanctioned || 0 });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// 1. Fetch loans that are APPROVED (by PD) but NOT YET SANCTIONED (by Manager)
-app.get('/api/loans/sanction-queue', cacheMiddleware(10), async (req, res) => {
-  try {
-    const [pdData, approvedLoans, readyLoansRaw] = await Promise.all([
-      fetchAll(() => 
-        supabase
-          .from('pd_verifications')
-          .select('member_id')
-          .or('status.ilike.APPROVED,pd_verified.eq.true')
-      ),
-      fetchAll(() => 
-        supabase
-          .from('loans')
-          .select('*, members(member_no)')
-          .eq('status', 'APPROVED')
-      ),
-      fetchAll(() => 
-        supabase
-          .from('loans')
-          .select('*, members(member_no)')
-          .eq('status', 'READY FOR PD')
-      )
-    ]);
-
-    const approvedMemberIds = new Set((pdData || []).map(pd => String(pd.member_id)).filter(Boolean));
-
-    // Filter in-memory
-    const readyLoans = (readyLoansRaw || []).filter(l => approvedMemberIds.has(String(l.member_id)));
-
-    const loans = [...(approvedLoans || []), ...readyLoans];
-
-    const formatted = loans.map(l => ({
-      ...l,
-      member_no: l.members?.member_no || l.id
-    }));
-
-    res.json(formatted);
-  } catch (error) {
-    console.error('Sanction queue error:', error);
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// 2. Sanction all loans in a center (Step 1 of Manager Workflow)
-app.post('/api/centers/:id/sanction', async (req, res) => {
-  const { id } = req.params;
-  const { amountSanctioned, schemeName, staffId, isSavingPlan, stpAmount, savingPerWeek } = req.body;
-  try {
-    // Get all PD-verified members for this center (APPROVED or VERIFIED or pd_verified=true)
-    const { data: pdData } = await supabase
-      .from('pd_verifications')
-      .select('member_id')
-      .eq('center_id', id)
-      .or('status.ilike.APPROVED,status.ilike.VERIFIED,pd_verified.eq.true');
-    const approvedMemberIds = (pdData || []).map(pd => Number(pd.member_id)).filter(Boolean);
-
-    // Fetch loans with status APPROVED
-    const { data: alreadyApprovedLoans, error: err1 } = await supabase
-      .from('loans')
-      .select('id')
-      .eq('center_id', id)
-      .eq('status', 'APPROVED');
-    if (err1) throw err1;
-
-    // Fetch loans with status READY FOR PD or VERIFIED (both are PD-complete states)
-    const { data: readyAndVerifiedLoans, error: err2 } = await supabase
-      .from('loans')
-      .select('id')
-      .eq('center_id', id)
-      .in('status', ['READY FOR PD', 'VERIFIED']);
-    if (err2) throw err2;
-
-    // Combine all sanctionable loans
-    const allSanctionableLoans = [
-      ...(alreadyApprovedLoans || []),
-      ...(readyAndVerifiedLoans || [])
-    ];
-
-    // Remove duplicates by id
-    const seen = new Set();
-    const approvedLoans = allSanctionableLoans.filter(l => {
-      if (seen.has(l.id)) return false;
-      seen.add(l.id);
-      return true;
-    });
-
-    if (approvedLoans.length === 0) {
-      return res.status(404).json({ error: 'No PD-Approved loans found for this center. Loans must be in APPROVED, VERIFIED, or READY FOR PD status.' });
-    }
-
-    const loanIds = approvedLoans.map(l => l.id);
-    const isSaving = Boolean(isSavingPlan) || String(schemeName || '').toLowerCase().includes('saving');
-    const resolvedStp = isSaving ? (stpAmount !== undefined && stpAmount !== '' ? Number(stpAmount) : 150) : 0;
-    const resolvedSavingPerWeek = isSaving ? (savingPerWeek !== undefined && savingPerWeek !== '' ? Number(savingPerWeek) : 100) : 0;
-
-    const baseUpdate = {
-      status: 'SANCTIONED',
-      amount_sanctioned: amountSanctioned,
-      scheme_name: schemeName,
-      sanctioned_at: new Date().toISOString(),
-      disbursement_app_status: 'STORED'
-    };
-
-    // Bulk update to SANCTIONED (include Saving/STP columns, fallback gracefully if SQL migration not run yet)
-    let { data, error } = await supabase
-      .from('loans')
-      .update({
-        ...baseUpdate,
-        is_saving_plan: isSaving,
-        stp_amount: resolvedStp,
-        saving_per_week: resolvedSavingPerWeek,
-        total_saving: 0
-      })
-      .in('id', loanIds)
-      .select();
-
-    if (error && /column|schema cache/i.test(error.message || '')) {
-      console.warn('Saving columns missing in loans table, falling back to base sanction update:', error.message);
-      const fallbackRes = await supabase
-        .from('loans')
-        .update(baseUpdate)
-        .in('id', loanIds)
-        .select();
-      data = fallbackRes.data;
-      error = fallbackRes.error;
-    }
-
-    if (error) throw error;
-
-    // Record STP entry in member_savings ledger if Saving Plan and STP > 0
-    if (isSaving && resolvedStp > 0 && Array.isArray(data) && data.length > 0) {
-      try {
-        const stpRows = data.map(l => ({
-          loan_id: l.id,
-          member_id: l.member_id || null,
-          member_name: l.member_name || l.person_name || 'Unknown',
-          center_id: l.center_id || Number(id),
-          center_name: l.center_name || null,
-          transaction_type: 'STP',
-          amount: resolvedStp,
-          notes: `Initial STP deduction on ${schemeName}`,
-          created_by: staffId || 'Manager'
-        }));
-        const { error: stpErr } = await supabase.from('member_savings').insert(stpRows);
-        if (stpErr) console.warn('Could not insert STP into member_savings (run add_saving_plan_setup.sql):', stpErr.message);
-      } catch (stpEx) {
-        console.warn('STP ledger insert skipped:', stpEx.message);
-      }
-    }
-
-    flushCache();
-    res.json({ message: `Successfully sanctioned ${data.length} loans. Stored in Supabase.`, count: data.length });
-  } catch (error) {
-    console.error('Bulk sanction error:', error);
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// New Endpoint: Send a sanctioned center to the disbursement app
-app.post('/api/centers/:id/send-to-disbursement', async (req, res) => {
-  const { id } = req.params;
-  try {
-    const { data, error } = await supabase
-      .from('loans')
-      .update({ disbursement_app_status: 'READY' })
-      .eq('center_id', id)
-      .eq('status', 'SANCTIONED');
-
-    if (error) throw error;
-    res.json({ message: 'Scheme sent to Disbursement app successfully' });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// Update center meeting day
-app.put('/api/centers/:id', async (req, res) => {
-  const { id } = req.params;
-  const { meeting_day } = req.body;
-  try {
-    const { data, error } = await supabase
-      .from('centers')
-      .update({ meeting_day })
-      .eq('id', id)
-      .select()
-      .single();
-
-    if (error) throw error;
-    res.json(data);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
 // Fetch all collection schedules (Consolidated & Enriched)
 app.get('/api/schedules', cacheMiddleware(10), async (req, res) => {
   try {
@@ -801,6 +1115,7 @@ app.get('/api/schedules', cacheMiddleware(10), async (req, res) => {
       
       return {
         ...s,
+        is_foreclosed: isForeclosedSchedule(s),
         staff_id: staffId ? String(staffId).trim() : 'N/A',
         staff_name: info?.name || 'Unknown',
         branch: info?.branch || 'N/A',
@@ -808,7 +1123,7 @@ app.get('/api/schedules', cacheMiddleware(10), async (req, res) => {
         nominee_name: loan?.nominee_name || null,
         nominee_mobile: loan?.nominee_mobile || null,
         nominee_relationship: loan?.nominee_relationship || null,
-        penalty: getPenalty(s.scheduled_date, s.status)
+        penalty: isForeclosedSchedule(s) ? 0 : getPenalty(s.scheduled_date, s.status)
       };
     });
 
@@ -819,369 +1134,29 @@ app.get('/api/schedules', cacheMiddleware(10), async (req, res) => {
   }
 });
 
-const GOVT_HOLIDAYS_2026 = [
-  '2026-01-01', // New Year's Day
-  '2026-01-15', // Pongal
-  '2026-01-16', // Thiruvalluvar Day
-  '2026-01-17', // Uzhavar Thirunal
-  '2026-01-26', // Republic Day
-  '2026-02-01', // Thai Poosam
-  '2026-03-19', // Telugu New Year's Day
-  '2026-03-21', // Ramzan (Id-ul-Fitr)
-  '2026-03-31', // Mahavir Jayanti
-  '2026-04-03', // Good Friday
-  '2026-04-14', // Tamil New Year / Dr. Ambedkar Jayanti
-  '2026-05-01', // May Day
-  '2026-05-28', // Bakrid (Id-ul-Zuha)
-  '2026-06-26', // Muharram
-  '2026-08-15', // Independence Day
-  '2026-08-26', // Milad-un-Nabi
-  '2026-09-04', // Krishna Jayanti
-  '2026-09-14', // Vinayakar Chathurthi
-  '2026-10-02', // Gandhi Jayanti
-  '2026-10-18', // Ayutha Pooja
-  '2026-10-19', // Vijaya Dashami
-  '2026-11-08', // Deepavali
-  '2026-12-25'  // Christmas Day
-];
-
-// Create a new collection schedule (Supports Multi-Week Plans & Grouping)
-app.post('/api/schedules', async (req, res) => {
-  const { centerId, centerName, scheduledDate, amount } = req.body;
-  const amtStr = String(amount);
-
-  // Define Loan Plans
-  const loanPlans = {
-    "10000": {
-      name: "₹10,000 (12-Week Plan)",
-      weeks: 12,
-      amounts: [1100, 1100, 1100, 1100, 1080, 1080, 1080, 1080, 1070, 1070, 1070, 1070]
-    },
-    "11000": {
-      name: "₹11,000 (15-Week Plan)",
-      weeks: 15,
-      amounts: [
-        1050, 1050, 1050, 1050,
-        1020, 1020, 1020, 1020,
-        960, 960, 960, 960,
-        940, 940, 940
-      ]
-    },
-    "12000": {
-      name: "₹12,000 (16-Week Plan)",
-      weeks: 16,
-      amounts: [
-        1050, 1050, 1050, 1050,
-        1020, 1020, 1020, 1020,
-        980, 980, 980, 980,
-        950, 950, 950, 950
-      ]
-    },
-    "13000": {
-      name: "₹13,000 (18-Week Plan)",
-      weeks: 18,
-      amounts: [
-        1050, 1050, 1050, 1050,
-        1020, 1020, 1020, 1020,
-        990, 990, 990, 990,
-        970, 970, 970, 970,
-        940, 940
-      ]
-    },
-    "15000": {
-      name: "₹15,000 (22-Week Plan)",
-      weeks: 22,
-      amounts: [
-        1000, 1000, 1000, 1000,
-        980, 980, 980, 980,
-        960, 960, 960, 960,
-        940, 940, 940, 940,
-        920, 920, 920, 920,
-        900, 900
-      ]
-    }
-  };
-
-  // Dedicated Plans for Saving Schemes:
-  // ₹10,000 (Saving): 15 weeks, ₹890 EMI + ₹100 Saving = ₹990/week
-  // ₹13,000 (Saving): 20 weeks, ₹890 EMI + ₹100 Saving = ₹990/week
-  // ₹15,000 (Saving): 25 weeks, ₹890 EMI + ₹100 Saving = ₹990/week
-  const savingPlans = {
-    "10000": {
-      name: "₹10,000 (Saving)",
-      weeks: 15,
-      emiPerWeek: 890,
-      savingPerWeek: 100,
-      amounts: Array(15).fill(990)
-    },
-    "13000": {
-      name: "₹13,000 (Saving)",
-      weeks: 20,
-      emiPerWeek: 890,
-      savingPerWeek: 100,
-      amounts: Array(20).fill(990)
-    },
-    "15000": {
-      name: "₹15,000 (Saving)",
-      weeks: 25,
-      emiPerWeek: 890,
-      savingPerWeek: 100,
-      amounts: Array(25).fill(990)
-    }
-  };
-  const saving10kPlan = savingPlans["10000"];
-  const saving13kPlan = savingPlans["13000"];
-  const saving15kPlan = savingPlans["15000"];
-
-  try {
-    // 0. Fetch custom holidays from Supabase to merge with fallback list
-    let dbHolidays = [];
-    try {
-      const { data: hData, error: hError } = await supabase
-        .from('holidays')
-        .select('holiday_date');
-      if (!hError && hData) {
-        dbHolidays = hData.map(h => h.holiday_date);
-      }
-    } catch (hErr) {
-      console.warn('Could not fetch custom holidays from DB, using fallback list:', hErr.message);
-    }
-
-    const isHoliday = (dateStr) => {
-      return GOVT_HOLIDAYS_2026.includes(dateStr) || dbHolidays.includes(dateStr);
-    };
-
-    const weekdaysArr = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-
-    const getAdjustedDate = (baseDate) => {
-      let tempDate = new Date(baseDate);
-      while (true) {
-        const year = tempDate.getFullYear();
-        const month = String(tempDate.getMonth() + 1).padStart(2, '0');
-        const day = String(tempDate.getDate()).padStart(2, '0');
-        const dateStr = `${year}-${month}-${day}`;
-        const dayOfWeek = tempDate.getDay(); // 0 = Sunday
-
-        if (dayOfWeek === 0 || isHoliday(dateStr)) {
-          // Shift 1 day before
-          tempDate.setDate(tempDate.getDate() - 1);
-        } else {
-          return {
-            dateStr,
-            dayName: weekdaysArr[dayOfWeek]
-          };
-        }
-      }
-    };
-
-    // 1. Get all eligible loans for this center that are in 'CREDITED' state
-    let { data: loansToActivate, error: loanFetchError } = await supabase
-      .from('loans')
-      .select('id, member_id, member_name, amount_sanctioned, scheme_name, is_saving_plan, saving_per_week')
-      .eq('center_id', Number(centerId))
-      .eq('status', 'CREDITED');
-
-    if (loanFetchError && /column|schema cache/i.test(loanFetchError.message || '')) {
-      const fallbackLoansRes = await supabase
-        .from('loans')
-        .select('id, member_id, member_name, amount_sanctioned, scheme_name')
-        .eq('center_id', Number(centerId))
-        .eq('status', 'CREDITED');
-      loansToActivate = fallbackLoansRes.data;
-      loanFetchError = fallbackLoansRes.error;
-    }
-
-    if (loanFetchError) throw loanFetchError;
-
-    // 2. Update their status to DISBURSED
-    if (loansToActivate && loansToActivate.length > 0) {
-      const loanIds = loansToActivate.map(l => l.id);
-      const { error: activeError } = await supabase
-        .from('loans')
-        .update({ status: 'DISBURSED' })
-        .in('id', loanIds);
-
-      if (activeError) console.error('Activation error during scheduling:', activeError);
-    }
-
-    // 3. Update Center Meeting Day based on the selected date
-    const centerDate = new Date(scheduledDate);
-    const centerMeetingDay = weekdaysArr[centerDate.getDay()];
-
-    await supabase
-      .from('centers')
-      .update({ meeting_day: centerMeetingDay })
-      .eq('id', Number(centerId));
-
-    // 4. Generate Weekly Collections PER MEMBER as 'Approved'
-    const results = [];
-    const errors = [];
-    let supportsScheduleSavingCols = true;
-
-    // Loop through each member
-    for (const loan of (loansToActivate || [])) {
-      const memberAmount = Number(loan.amount_sanctioned) || 10000;
-      const isSavingLoan = Boolean(loan.is_saving_plan) || String(loan.scheme_name || '').toLowerCase().includes('saving');
-
-      let memberPlan;
-      let multiplier = 1;
-      let iterations = 12;
-      let weeklySaving = 0;
-
-      if (isSavingLoan) {
-        const is15k = memberAmount === 15000 || String(loan.scheme_name || '').includes('15000') || String(loan.scheme_name || '').includes('15,000');
-        const is13k = memberAmount === 13000 || String(loan.scheme_name || '').includes('13000') || String(loan.scheme_name || '').includes('13,000');
-        memberPlan = is15k ? saving15kPlan : is13k ? saving13kPlan : saving10kPlan;
-        iterations = memberPlan.weeks; // 25 weeks for 15k, 20 weeks for 13k, 15 weeks for 10k
-        multiplier = 1;
-        weeklySaving = Number(loan.saving_per_week) || memberPlan.savingPerWeek;
-      } else if (loanPlans[String(memberAmount)]) {
-        // If there's an exact plan match (e.g. 10000, 12000), use its exact amounts
-        memberPlan = loanPlans[String(memberAmount)];
-        iterations = memberPlan.weeks;
-        multiplier = 1; // Exact match, no scaling needed
-      } else {
-        // Fallback to 10k plan scaled up
-        memberPlan = loanPlans["10000"];
-        iterations = 12;
-        multiplier = memberAmount / 10000;
-      }
-
-      // Generate all weeks for this specific member
-      for (let i = 0; i < iterations; i++) {
-        const baseDate = new Date(scheduledDate);
-        baseDate.setDate(baseDate.getDate() + (i * 7));
-
-        const adjusted = getAdjustedDate(baseDate);
-        const finalSchDate = adjusted.dateStr;
-        const scheduledDayName = adjusted.dayName;
-
-        // Calculate member-specific installment for this week
-        const currentAmount = memberPlan.amounts[i] * multiplier;
-        const currentSaving = isSavingLoan ? weeklySaving : 0;
-        const currentEmi = isSavingLoan ? Math.max(0, currentAmount - currentSaving) : currentAmount;
-
-        const baseRow = {
-          center_id: Number(centerId),
-          center_name: centerName,
-          loan_id: loan.id,
-          member_id: loan.member_id || loan.id,
-          member_name: loan.member_name,
-          week_number: i + 1,
-          scheduled_date: finalSchDate,
-          scheduled_day: scheduledDayName,
-          amount: currentAmount,
-          status: 'Approved'
-        };
-
-        let insertRes;
-        if (supportsScheduleSavingCols) {
-          insertRes = await supabase
-            .from('collection_schedules')
-            .insert([{
-              ...baseRow,
-              emi_amount: currentEmi,
-              saving_amount: currentSaving,
-              plan_name: memberPlan.name
-            }])
-            .select()
-            .single();
-
-          if (insertRes.error && /column|schema cache/i.test(insertRes.error.message || '')) {
-            supportsScheduleSavingCols = false;
-            insertRes = await supabase
-              .from('collection_schedules')
-              .insert([baseRow])
-              .select()
-              .single();
-          }
-        } else {
-          insertRes = await supabase
-            .from('collection_schedules')
-            .insert([baseRow])
-            .select()
-            .single();
-        }
-
-        if (insertRes.error) {
-          console.error('Insert error:', insertRes.error);
-          errors.push(insertRes.error.message);
-        } else {
-          results.push(insertRes.data);
-        }
-      }
-    }
-
-    flushCache();
-    res.json({
-      message: `Center Activated! Generated ${results.length} member-level schedules for ${centerMeetingDay}s.`,
-      count: results.length,
-      errors: errors.length > 0 ? errors : null
-    });
-
-  } catch (error) {
-    console.error('SCHEDULE CREATE CRITICAL ERROR:', error);
-    res.status(500).json({ error: error.message });
-  }
-});
-
-
-// Approve a collection schedule (Supports Bulk Approval via plan_id)
-app.put('/api/schedules/:id/approve', async (req, res) => {
-  const { id } = req.params;
-  const { staffId } = req.body;
-  try {
-    const { data, error } = await supabase
-      .from('collection_schedules')
-      .update({
-        status: 'Approved',
-        approved_at: new Date().toISOString(),
-        approved_by: staffId
-      })
-      .eq('id', id)
-      .select();
-
-    if (error) throw error;
-    res.json(data);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// Reject a collection schedule (Supports Bulk Rejection via plan_id)
-app.put('/api/schedules/:id/reject', async (req, res) => {
-  const { id } = req.params;
-  const { staffId } = req.body;
-  try {
-    const { data, error } = await supabase
-      .from('collection_schedules')
-      .update({
-        status: 'Rejected',
-        approved_at: new Date().toISOString(),
-        approved_by: staffId
-      })
-      .eq('id', id)
-      .select();
-
-    if (error) throw error;
-    res.json(data);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
 // Helper: Credit weekly saving into member_savings ledger & loans.total_saving when collection is Received
 async function creditWeeklySavingsForSchedules(schedulesList, actorId) {
   if (!Array.isArray(schedulesList) || schedulesList.length === 0) return;
 
   try {
-    const memberOrLoanIds = [...new Set(schedulesList.map(s => s.member_id).filter(Boolean))];
+    // NEVER credit weekly savings for foreclosed rows (saving_amount = 0 / plan_name = FORECLOSED...)
+    const eligibleSchedules = schedulesList.filter(s => {
+      if (!s) return false;
+      if (isForeclosedSchedule(s)) return false;
+      if (s.saving_amount !== null && s.saving_amount !== undefined && Number(s.saving_amount) === 0) return false;
+      return true;
+    });
+    if (eligibleSchedules.length === 0) return;
+
+    const memberOrLoanIds = [...new Set(
+      eligibleSchedules.flatMap(s => [s.loan_id, s.member_id]).filter(Boolean)
+    )];
     if (memberOrLoanIds.length === 0) return;
 
     // Fetch matching loans to check saving_per_week & scheme_name
     const { data: loans } = await supabase
       .from('loans')
-      .select('id, member_id, member_name, scheme_name, is_saving_plan, saving_per_week, total_saving')
+      .select('id, member_id, member_name, scheme_name, status, is_saving_plan, saving_per_week, total_saving')
       .or(`id.in.(${memberOrLoanIds.join(',')}),member_id.in.(${memberOrLoanIds.join(',')})`);
 
     const loanById = {};
@@ -1194,10 +1169,13 @@ async function creditWeeklySavingsForSchedules(schedulesList, actorId) {
     const savingRows = [];
     const loanIncrementMap = {};
 
-    for (const s of schedulesList) {
-      const loan = loanById[String(s.member_id)] || loanByMemberId[String(s.member_id)];
+    for (const s of eligibleSchedules) {
+      const loan = (s.loan_id && loanById[String(s.loan_id)]) || loanById[String(s.member_id)] || loanByMemberId[String(s.member_id)];
       const isSavingLoan = Boolean(loan?.is_saving_plan) || String(loan?.scheme_name || s.plan_name || '').toLowerCase().includes('saving');
-      const savingAmt = Number(s.saving_amount) || (isSavingLoan ? (Number(loan?.saving_per_week) || 100) : 0);
+      const hasExplicitSaving = s.saving_amount !== null && s.saving_amount !== undefined;
+      const savingAmt = hasExplicitSaving
+        ? (Number(s.saving_amount) || 0)
+        : (isSavingLoan ? (Number(loan?.saving_per_week) || 100) : 0);
 
       if (savingAmt > 0 && loan?.id) {
         savingRows.push({
@@ -1299,6 +1277,29 @@ async function markSchedulesReceivedPreserveTimestamp(matchingRows, managerId = 
   }
 
   await creditWeeklySavingsForSchedules(updatedRows, managerId);
+
+  // If any received schedules were foreclosed rows, synchronize their foreclosure verification state once all foreclosed rows for that loan are Received
+  const foreclosedLoanIds = [...new Set(
+    updatedRows
+      .filter(r => isForeclosedSchedule(r))
+      .map(r => r.loan_id)
+      .filter(Boolean)
+  )];
+  if (foreclosedLoanIds.length > 0) {
+    const { data: remainingPaid } = await supabase
+      .from('collection_schedules')
+      .select('loan_id, plan_name')
+      .in('loan_id', foreclosedLoanIds)
+      .in('status', ['Paid', 'Partial']);
+    const stillPendingLoanIds = new Set(
+      (remainingPaid || []).filter(r => isForeclosedSchedule(r)).map(r => String(r.loan_id))
+    );
+    const fullyVerifiedLoanIds = foreclosedLoanIds.filter(lid => !stillPendingLoanIds.has(String(lid)));
+    if (fullyVerifiedLoanIds.length > 0) {
+      await syncForeclosureVerifyState(fullyVerifiedLoanIds, { verifiedBy: managerId });
+    }
+  }
+
   flushCache();
   return updatedRows;
 }
@@ -1325,25 +1326,43 @@ app.put('/api/schedules/receive-bulk', async (req, res) => {
 // Fetch all schedules in 'Paid' status waiting for manager's receipt, grouped by staff and date
 app.get('/api/schedules/pending-receive', cacheMiddleware(5), async (req, res) => {
   try {
-    const { data: schedules, error: schError } = await supabase
+    let schRes = await supabase
       .from('collection_schedules')
-      .select('id, center_id, center_name, member_name, amount, collected_amount, status, scheduled_date')
+      .select('id, center_id, center_name, loan_id, member_id, member_name, week_number, amount, emi_amount, saving_amount, collected_amount, plan_name, status, scheduled_date, approved_at')
       .eq('status', 'Paid');
 
-    if (schError) throw schError;
+    if (schRes.error && isMissingTableOrColError(schRes.error)) {
+      schRes = await supabase
+        .from('collection_schedules')
+        .select('id, center_id, center_name, member_id, member_name, week_number, amount, collected_amount, status, scheduled_date, approved_at')
+        .eq('status', 'Paid');
+    }
 
-    if (!schedules || schedules.length === 0) {
+    if (schRes.error) throw schRes.error;
+    const schedules = schRes.data || [];
+
+    if (schedules.length === 0) {
       return res.json([]);
     }
 
-    // Fetch centers and staff to associate staff with schedules
-    const [centersRes, staffRes] = await Promise.all([
+    // Fetch centers, staff, foreclosures, and members for enrichment
+    const [centersRes, staffRes, foreclosuresData, membersRes] = await Promise.all([
       supabase.from('centers').select('id, staff_id'),
-      supabase.from('staff').select('staff_id, name, branch')
+      supabase.from('staff').select('staff_id, name, branch'),
+      fetchForeclosuresData({ syncIfTableExists: false }).catch(() => ({ records: [] })),
+      supabase.from('members').select('id, member_no')
     ]);
 
     const centers = centersRes.data || [];
     const staffList = staffRes.data || [];
+    const foreclosureByLoanId = {};
+    (foreclosuresData.records || []).forEach(fc => {
+      if (fc.loan_id) foreclosureByLoanId[String(fc.loan_id)] = fc;
+    });
+    const memberNoMap = {};
+    (membersRes.data || []).forEach(m => {
+      if (m.id && m.member_no) memberNoMap[String(m.id)] = m.member_no;
+    });
 
     const centerToStaffMap = {};
     centers.forEach(c => {
@@ -1360,15 +1379,10 @@ app.get('/api/schedules/pending-receive', cacheMiddleware(5), async (req, res) =
       }
     });
 
-    // Group by staff_id + scheduled_date
     const groupings = {};
-
-    schedules.forEach(s => {
-      const staffId = centerToStaffMap[s.center_id] || 'unassigned';
+    const ensureGroup = (staffId, dateKey) => {
       const staffInfo = staffInfoMap[staffId] || { name: 'Unassigned Staff', branch: 'N/A' };
-      const dateKey = s.scheduled_date;
       const groupKey = `${staffId}_${dateKey}`;
-
       if (!groupings[groupKey]) {
         groupings[groupKey] = {
           key: groupKey,
@@ -1377,32 +1391,116 @@ app.get('/api/schedules/pending-receive', cacheMiddleware(5), async (req, res) =
           branch: staffInfo.branch,
           scheduled_date: dateKey,
           total_collected: 0,
+          regular_emi_collected: 0,
+          regular_saving_collected: 0,
+          foreclosure_collected: 0,
           collections_count: 0,
+          schedule_ids: [],
           centers: {}
         };
       }
+      return groupings[groupKey];
+    };
 
-      const amt = Number(s.collected_amount) || Number(s.amount) || 0;
-      groupings[groupKey].total_collected += amt;
-      groupings[groupKey].collections_count += 1;
-
-      const cid = s.center_id;
-      if (!groupings[groupKey].centers[cid]) {
-        groupings[groupKey].centers[cid] = {
+    const ensureCenter = (grp, cid, centerName) => {
+      if (!grp.centers[cid]) {
+        grp.centers[cid] = {
           center_id: cid,
-          center_name: s.center_name || 'Unknown Center',
+          center_name: centerName || 'Unknown Center',
           collected: 0,
           members: []
         };
       }
+      return grp.centers[cid];
+    };
 
-      groupings[groupKey].centers[cid].collected += amt;
-      groupings[groupKey].centers[cid].members.push({
+    // Separate foreclosed rows so each loan_id is grouped into ONE summary entry
+    const foreclosedGroups = {};
+
+    schedules.forEach(s => {
+      const staffId = centerToStaffMap[s.center_id] || 'unassigned';
+      if (isForeclosedSchedule(s, foreclosureByLoanId)) {
+        const fc = s.loan_id ? foreclosureByLoanId[String(s.loan_id)] : null;
+        const fcDateKey = (s.approved_at ? getIstDateStr(new Date(s.approved_at)) : null) || fc?.foreclosed_date_ist || s.scheduled_date;
+        const loanKey = `${staffId}_${fcDateKey}_${s.loan_id || s.member_id || s.id}`;
+        if (!foreclosedGroups[loanKey]) {
+          foreclosedGroups[loanKey] = { staffId, dateKey: fcDateKey, fc, rows: [] };
+        }
+        foreclosedGroups[loanKey].rows.push(s);
+        return;
+      }
+
+      const grp = ensureGroup(staffId, s.scheduled_date);
+      const amt = Number(s.collected_amount) || Number(s.amount) || 0;
+      const savingPart = (s.saving_amount !== null && s.saving_amount !== undefined)
+        ? Math.min(amt, Number(s.saving_amount) || 0)
+        : 0;
+      const emiPart = Math.max(0, amt - savingPart);
+
+      grp.total_collected += amt;
+      grp.regular_emi_collected += emiPart;
+      grp.regular_saving_collected += savingPart;
+      grp.collections_count += 1;
+      grp.schedule_ids.push(s.id);
+
+      const centerObj = ensureCenter(grp, s.center_id, s.center_name);
+      centerObj.collected += amt;
+      centerObj.members.push({
         schedule_id: s.id,
+        loan_id: s.loan_id || null,
+        member_id: s.member_id || null,
+        member_no: (s.member_id && memberNoMap[String(s.member_id)]) || (s.member_id ? `LN-${s.member_id}` : null),
         member_name: s.member_name,
         amount: Number(s.amount) || 0,
+        emi_amount: emiPart,
+        saving_amount: savingPart,
         collected_amount: amt,
-        status: s.status
+        status: s.status,
+        is_foreclosure: false
+      });
+    });
+
+    // Add grouped foreclosed loans (1 row per loan_id)
+    Object.values(foreclosedGroups).forEach(({ staffId, dateKey, fc, rows }) => {
+      rows.sort((a, b) => (a.week_number || 0) - (b.week_number || 0));
+      const first = rows[0];
+      const grp = ensureGroup(staffId, dateKey);
+      const rowCollectedSum = rows.reduce((sum, r) => sum + (Number(r.collected_amount) || 0), 0);
+      const netPaid = fc?.net_settlement_paid ?? rowCollectedSum;
+      const waiverPct = fc?.waiver_percentage ?? parseWaiverPctFromPlanName(first.plan_name);
+      const waiverAmt = fc?.waiver_amount ?? 0;
+      const excludedSaving = fc?.excluded_saving_amount ?? 0;
+      const weekNums = fc?.foreclosed_week_numbers?.length
+        ? fc.foreclosed_week_numbers
+        : rows.map(r => r.week_number).filter(n => n != null);
+      const rowIds = rows.map(r => r.id);
+
+      grp.total_collected += netPaid;
+      grp.foreclosure_collected += netPaid;
+      grp.collections_count += 1;
+      grp.schedule_ids.push(...rowIds);
+
+      const centerObj = ensureCenter(grp, first.center_id, fc?.center_name || first.center_name);
+      centerObj.collected += netPaid;
+      centerObj.members.push({
+        schedule_id: first.id,
+        schedule_ids: rowIds,
+        loan_id: fc?.loan_id || first.loan_id || null,
+        member_id: fc?.member_id || first.member_id || null,
+        member_no: fc?.member_no || (first.member_id && memberNoMap[String(first.member_id)]) || (first.member_id ? `LN-${first.member_id}` : null),
+        member_name: fc?.member_name || first.member_name,
+        amount: fc?.remaining_emi_gross ?? rows.reduce((sum, r) => sum + (Number(r.amount) || 0), 0),
+        collected_amount: netPaid,
+        emi_amount: netPaid,
+        saving_amount: 0,
+        excluded_saving_amount: excludedSaving,
+        waiver_percentage: waiverPct,
+        waiver_amount: waiverAmt,
+        foreclosed_weeks_count: fc?.foreclosed_weeks_count || rows.length,
+        foreclosed_week_numbers: weekNums,
+        existing_saving_balance: fc?.existing_saving_balance ?? 0,
+        status: 'Paid',
+        is_foreclosure: true
       });
     });
 
@@ -1471,68 +1569,6 @@ app.put('/api/schedules/receive-staff-bulk', async (req, res) => {
 
 
 
-// Fetch members for a specific schedule's center (PD APPROVED ONLY)
-app.get('/api/schedules/:id/members', async (req, res) => {
-  const { id } = req.params;
-  console.log(`\n--- DEBUG: Fetching members for schedule ${id} ---`);
-  try {
-    const { data: schedule, error: schError } = await supabase
-      .from('collection_schedules')
-      .select('center_id')
-      .eq('id', id)
-      .single();
-
-    if (schError || !schedule) throw schError || new Error('Schedule not found');
-    console.log(`DEBUG: Target Center ID: ${schedule.center_id}`);
-
-    // 1. Fetch ALL PD verifications for this center to see what's happening
-    const { data: allPDs, error: pdError } = await supabase
-      .from('pd_verifications')
-      .select('*')
-      .eq('center_id', schedule.center_id);
-
-    if (pdError) {
-      console.error('PD fetch error:', pdError);
-      throw pdError;
-    }
-
-    console.log(`DEBUG: Total PD records found for center ${schedule.center_id}: ${allPDs?.length || 0}`);
-    if (allPDs && allPDs.length > 0) {
-      console.log('DEBUG: PD Data Sample:', JSON.stringify(allPDs.slice(0, 2), null, 2));
-    }
-
-    // 2. Filter for approved ones (Case-insensitive)
-    const approvedPDs = (allPDs || []).filter(pd => {
-      const status = String(pd.status || '').toUpperCase();
-      const verified = String(pd.pd_verified).toLowerCase();
-      return status === 'APPROVED' || verified === 'true';
-    });
-
-    console.log(`DEBUG: Approved PD records count: ${approvedPDs.length}`);
-
-    const approvedMemberIds = approvedPDs.map(pd => Number(pd.member_id)).filter(Boolean);
-
-    if (approvedMemberIds.length === 0) {
-      console.log('DEBUG: NO APPROVED MEMBERS FOUND in pd_verifications');
-      return res.json([]);
-    }
-
-    // 3. Fetch members who are in the approved list
-    const { data: members, error: memError } = await supabase
-      .from('members')
-      .select('id, name, member_no')
-      .in('id', approvedMemberIds);
-
-    if (memError) throw memError;
-    console.log(`DEBUG: Success! Returning ${members.length} members`);
-
-    res.json(members);
-  } catch (error) {
-    console.error('CRITICAL FETCH ERROR:', error);
-    res.status(500).json({ error: error.message });
-  }
-});
-
 // Fetch members for a specific center (PD APPROVED ONLY)
 app.get('/api/centers/:id/members', async (req, res) => {
   const { id } = req.params;
@@ -1600,13 +1636,28 @@ app.get('/api/staff/performance', cacheMiddleware(10), async (req, res) => {
 
     // 3. Fetch all pending collection schedules (up to today only) using fetchAll helper to get all branches/centers
     const today = new Date().toISOString().split('T')[0];
-    const schedules = await fetchAll(() => 
-      supabase
-        .from('collection_schedules')
-        .select('center_id, amount')
-        .neq('status', 'Received')
-        .lte('scheduled_date', today)
-    );
+    let schedules;
+    try {
+      schedules = await fetchAll(() => 
+        supabase
+          .from('collection_schedules')
+          .select('center_id, amount, status, plan_name')
+          .neq('status', 'Received')
+          .lte('scheduled_date', today)
+      );
+    } catch (colErr) {
+      if (isMissingTableOrColError(colErr)) {
+        schedules = await fetchAll(() => 
+          supabase
+            .from('collection_schedules')
+            .select('center_id, amount')
+            .neq('status', 'Received')
+            .lte('scheduled_date', today)
+        );
+      } else {
+        throw colErr;
+      }
+    }
 
     // 4. Aggregate performance data
     const staffPerformance = staffList
@@ -1617,9 +1668,9 @@ app.get('/api/staff/performance', cacheMiddleware(10), async (req, res) => {
           .filter(c => c.staff_id === staff.staff_id)
           .map(c => c.id);
 
-        // Calculate total scheduled collection amount for those centers
+        // Calculate total scheduled collection amount for those centers (excluding foreclosed schedules)
         const totalCollection = schedules
-          .filter(s => managedCenterIds.includes(s.center_id))
+          .filter(s => managedCenterIds.includes(s.center_id) && !isForeclosedSchedule(s))
           .reduce((sum, s) => sum + (Number(s.amount) || 0), 0);
 
         return {
@@ -1637,29 +1688,34 @@ app.get('/api/staff/performance', cacheMiddleware(10), async (req, res) => {
   }
 });
 
-// Staff Daily Performance: per-staff today's regular target/collected, OD recovered today, penalty, bill counts, and center breakdown
+// Staff Daily Performance: per-staff today's regular EMI, regular savings, OD, penalty, advance, and grouped foreclosure settlements
 app.get('/api/staff-daily-performance', cacheMiddleware(10), async (req, res) => {
   try {
-    const getIstDateStr = (d = new Date()) => new Date(d.getTime() + 330 * 60000).toISOString().split('T')[0];
     const date = req.query.date || getIstDateStr();
     const istStartIso = new Date(`${date}T00:00:00+05:30`).toISOString();
     const istEndIso = new Date(`${date}T23:59:59.999+05:30`).toISOString();
 
-    // 1. Fetch all staff (RO only)
-    const { data: staffList, error: staffError } = await supabase
-      .from('staff')
-      .select('staff_id, name, branch, role');
-    if (staffError) throw staffError;
+    // 1. Fetch all staff (RO only), centers, and foreclosures concurrently
+    const [staffRes, centersRes, foreclosuresData] = await Promise.all([
+      supabase.from('staff').select('staff_id, name, branch, role'),
+      supabase.from('centers').select('id, name, staff_id'),
+      fetchForeclosuresData({ syncIfTableExists: false }).catch(() => ({ records: [] }))
+    ]);
+    if (staffRes.error) throw staffRes.error;
+    if (centersRes.error) throw centersRes.error;
 
-    // 2. Fetch all centers
-    const { data: centers, error: centerError } = await supabase
-      .from('centers')
-      .select('id, name, staff_id');
-    if (centerError) throw centerError;
+    const staffList = staffRes.data || [];
+    const centers = centersRes.data || [];
+    const foreclosureRecords = foreclosuresData.records || [];
+    const foreclosureByLoanId = {};
+    foreclosureRecords.forEach(fc => {
+      if (fc.loan_id) foreclosureByLoanId[String(fc.loan_id)] = fc;
+    });
 
     // Helper: query collection_schedules with column fallback for older schemas
     const fetchSchedulesWithFallback = async (applyFilter) => {
       const columnSets = [
+        'id, center_id, center_name, loan_id, member_id, member_name, amount, emi_amount, saving_amount, collected_amount, plan_name, status, scheduled_date, approved_at, week_number',
         'id, center_id, center_name, loan_id, member_id, member_name, amount, emi_amount, saving_amount, collected_amount, status, scheduled_date, approved_at, week_number',
         'id, center_id, center_name, loan_id, member_id, member_name, amount, collected_amount, status, scheduled_date, approved_at, week_number',
         'id, center_id, center_name, member_id, member_name, amount, collected_amount, status, scheduled_date, approved_at, week_number'
@@ -1674,7 +1730,7 @@ app.get('/api/staff-daily-performance', cacheMiddleware(10), async (req, res) =>
       throw lastError;
     };
 
-    // 3. Fetch regular schedules for selected date & other-date (OD / Advance) schedules collected on selected IST date
+    // 3. Fetch regular schedules for selected date & other-date (OD / Advance / Foreclosed) schedules collected on selected IST date
     const [schedules, otherDateSchedules] = await Promise.all([
       fetchSchedulesWithFallback((q) => q.eq('scheduled_date', date)),
       fetchSchedulesWithFallback((q) =>
@@ -1685,13 +1741,28 @@ app.get('/api/staff-daily-performance', cacheMiddleware(10), async (req, res) =>
       )
     ]);
 
-    const allRelevantSchedules = [...schedules, ...otherDateSchedules];
+    const seenScheduleIds = new Set();
+    const allRelevantSchedules = [];
+    [...schedules, ...otherDateSchedules].forEach(s => {
+      if (!s || seenScheduleIds.has(s.id)) return;
+      seenScheduleIds.add(s.id);
+      allRelevantSchedules.push(s);
+    });
 
     // 3b. Fetch loan amounts and member LN numbers (member_no)
     const toNumericIds = (vals) => [...new Set(vals.map(Number).filter(n => Number.isFinite(n) && n > 0))];
-    const scheduleLoanIds = toNumericIds(allRelevantSchedules.map(s => s.loan_id));
-    const scheduleMemberIds = toNumericIds(allRelevantSchedules.map(s => s.member_id));
-    const scheduleCenterIds = toNumericIds(allRelevantSchedules.map(s => s.center_id));
+    const scheduleLoanIds = toNumericIds([
+      ...allRelevantSchedules.map(s => s.loan_id),
+      ...foreclosureRecords.map(fc => fc.loan_id)
+    ]);
+    const scheduleMemberIds = toNumericIds([
+      ...allRelevantSchedules.map(s => s.member_id),
+      ...foreclosureRecords.map(fc => fc.member_id)
+    ]);
+    const scheduleCenterIds = toNumericIds([
+      ...allRelevantSchedules.map(s => s.center_id),
+      ...foreclosureRecords.map(fc => fc.center_id)
+    ]);
     const loanLookupIds = [...new Set([...scheduleLoanIds, ...scheduleMemberIds])];
     const normalizeName = (val) => String(val || '').trim().toLowerCase();
 
@@ -1705,7 +1776,7 @@ app.get('/api/staff-daily-performance', cacheMiddleware(10), async (req, res) =>
     if (loanLookupIds.length > 0) {
       const { data: loans, error: loansError } = await supabase
         .from('loans')
-        .select('id, member_id, member_name, center_id, amount_sanctioned')
+        .select('id, member_id, member_name, center_id, amount_sanctioned, scheme_name, is_saving_plan')
         .or(`id.in.(${loanLookupIds.join(',')}),member_id.in.(${loanLookupIds.join(',')})`);
 
       if (!loansError && loans) {
@@ -1788,7 +1859,8 @@ app.get('/api/staff-daily-performance', cacheMiddleware(10), async (req, res) =>
         resolvedLoanId,
         resolvedMemberId,
         resolvedMemberNo,
-        totalLoan: Number(matchedLoan?.amount_sanctioned) || 0
+        totalLoan: Number(matchedLoan?.amount_sanctioned) || 0,
+        matchedLoan
       };
     };
 
@@ -1807,24 +1879,44 @@ app.get('/api/staff-daily-performance', cacheMiddleware(10), async (req, res) =>
           branch: s.branch || 'N/A',
           target: 0,
           collected: 0,
+          regular_emi_collected: 0,
+          regular_saving_only: 0,
+          regular_saving_collected: 0,
           regular_penalty: 0,
           regular_total_bills: 0,
           regular_paid_bills: 0,
           od_emi_collected: 0,
+          od_saving_collected: 0,
           od_penalty: 0,
           od_collected: 0,
           od_bills_count: 0,
+          advance_emi_collected: 0,
+          advance_saving_collected: 0,
           advance_collected: 0,
           advance_bills_count: 0,
+          foreclosure_collected: 0,
+          foreclosure_bills_count: 0,
           pending_receive_ids: [],
           centers: {},
           od_bills: [],
-          advance_bills: []
+          advance_bills: [],
+          foreclosure_bills: []
         };
       });
 
-    // 6a. Aggregate regular schedules for selected date (only count cash actually collected on selected IST date)
-    schedules.forEach(s => {
+    // Partition out foreclosed schedule rows so they NEVER inflate Regular Target, Regular Savings, or Advance Bills
+    const regularSchedules = schedules.filter(s => !isForeclosedSchedule(s, foreclosureByLoanId));
+    const otherDateNonForeclosed = otherDateSchedules.filter(s => !isForeclosedSchedule(s, foreclosureByLoanId));
+    const foreclosedTodayRows = allRelevantSchedules.filter(s => {
+      if (!isForeclosedSchedule(s, foreclosureByLoanId)) return false;
+      const isPaidStatus = s.status === 'Paid' || s.status === 'Received' || s.status === 'Partial';
+      if (!isPaidStatus) return false;
+      const collectedIstDate = s.approved_at ? getIstDateStr(new Date(s.approved_at)) : null;
+      return collectedIstDate ? collectedIstDate === date : s.scheduled_date === date;
+    });
+
+    // 6a. Aggregate regular non-foreclosed schedules for selected date
+    regularSchedules.forEach(s => {
       const centerInfo = centerToStaff[s.center_id];
       if (!centerInfo || !centerInfo.staff_id) return;
       const sid = centerInfo.staff_id;
@@ -1838,9 +1930,18 @@ app.get('/api/staff-daily-performance', cacheMiddleware(10), async (req, res) =>
       const rawPaidAmt = isPaidStatus ? (Number(s.collected_amount) || amt) : 0;
       const collAmt = isCollectedOnSelectedDate ? rawPaidAmt : 0;
       const regPenalty = isCollectedOnSelectedDate ? Math.max(0, collAmt - amt) : 0;
+      const basePaid = Math.max(0, collAmt - regPenalty);
+      const hasSavingCol = s.saving_amount !== null && s.saving_amount !== undefined;
+      const savingPart = isCollectedOnSelectedDate && hasSavingCol
+        ? Math.min(basePaid, Number(s.saving_amount) || 0)
+        : 0;
+      const emiPart = Math.max(0, basePaid - savingPart);
 
       staffMap[sid].target += amt;
       staffMap[sid].collected += collAmt;
+      staffMap[sid].regular_emi_collected += emiPart;
+      staffMap[sid].regular_saving_only += savingPart;
+      staffMap[sid].regular_saving_collected += savingPart;
       staffMap[sid].regular_penalty += regPenalty;
       staffMap[sid].regular_total_bills += 1;
       if (isCollectedOnSelectedDate) {
@@ -1875,7 +1976,7 @@ app.get('/api/staff-daily-performance', cacheMiddleware(10), async (req, res) =>
         member_no: meta.resolvedMemberNo,
         member_name: s.member_name,
         amount: amt,
-        emi_amount: Number(s.emi_amount) || amt,
+        emi_amount: hasSavingCol ? (Number(s.emi_amount) || Math.max(0, amt - (Number(s.saving_amount) || 0))) : amt,
         saving_amount: Number(s.saving_amount) || 0,
         total_loan: meta.totalLoan,
         collected: collAmt,
@@ -1886,9 +1987,9 @@ app.get('/api/staff-daily-performance', cacheMiddleware(10), async (req, res) =>
       });
     });
 
-    // 6b. Aggregate OD (< date) & Advance (> date) schedules collected on selected IST date
+    // 6b. Aggregate OD (< date) & Advance (> date) non-foreclosed schedules collected on selected IST date
     const selectedDateMs = new Date(`${date}T00:00:00Z`).getTime();
-    otherDateSchedules.forEach(s => {
+    otherDateNonForeclosed.forEach(s => {
       const centerInfo = centerToStaff[s.center_id];
       if (!centerInfo || !centerInfo.staff_id) return;
       const sid = centerInfo.staff_id;
@@ -1899,6 +2000,7 @@ app.get('/api/staff-daily-performance', cacheMiddleware(10), async (req, res) =>
       const dueDateMs = s.scheduled_date ? new Date(`${s.scheduled_date}T00:00:00Z`).getTime() : selectedDateMs;
       const isAdvance = s.scheduled_date > date;
       const meta = resolveScheduleMeta(s);
+      const hasSavingCol = s.saving_amount !== null && s.saving_amount !== undefined;
 
       if (s.status === 'Paid' || s.status === 'Partial') {
         staffMap[sid].pending_receive_ids.push(s.id);
@@ -1906,6 +2008,12 @@ app.get('/api/staff-daily-performance', cacheMiddleware(10), async (req, res) =>
 
       if (isAdvance) {
         const daysEarly = Math.max(1, Math.round((dueDateMs - selectedDateMs) / 86400000));
+        const savingPart = hasSavingCol ? Math.min(collAmt, Number(s.saving_amount) || 0) : 0;
+        const emiPart = Math.max(0, collAmt - savingPart);
+
+        staffMap[sid].advance_emi_collected += emiPart;
+        staffMap[sid].advance_saving_collected += savingPart;
+        staffMap[sid].regular_saving_collected += savingPart;
         staffMap[sid].advance_collected += collAmt;
         staffMap[sid].advance_bills_count += 1;
         staffMap[sid].advance_bills.push({
@@ -1919,6 +2027,8 @@ app.get('/api/staff-daily-performance', cacheMiddleware(10), async (req, res) =>
           scheduled_date: s.scheduled_date,
           week_number: s.week_number || null,
           amount: amt,
+          emi_collected: emiPart,
+          saving_amount: savingPart,
           collected: collAmt,
           total_loan: meta.totalLoan,
           days_early: daysEarly,
@@ -1927,10 +2037,14 @@ app.get('/api/staff-daily-performance', cacheMiddleware(10), async (req, res) =>
         });
       } else {
         const penalty = Math.max(0, collAmt - amt);
-        const emiCollected = Math.max(0, collAmt - penalty);
+        const basePaid = Math.max(0, collAmt - penalty);
+        const savingPart = hasSavingCol ? Math.min(basePaid, Number(s.saving_amount) || 0) : 0;
+        const emiCollected = Math.max(0, basePaid - savingPart);
         const daysLate = Math.max(0, Math.round((selectedDateMs - dueDateMs) / 86400000));
 
         staffMap[sid].od_emi_collected += emiCollected;
+        staffMap[sid].od_saving_collected += savingPart;
+        staffMap[sid].regular_saving_collected += savingPart;
         staffMap[sid].od_penalty += penalty;
         staffMap[sid].od_collected += collAmt;
         staffMap[sid].od_bills_count += 1;
@@ -1946,6 +2060,7 @@ app.get('/api/staff-daily-performance', cacheMiddleware(10), async (req, res) =>
           week_number: s.week_number || null,
           amount: amt,
           emi_collected: emiCollected,
+          saving_amount: savingPart,
           penalty,
           collected: collAmt,
           total_loan: meta.totalLoan,
@@ -1956,14 +2071,122 @@ app.get('/api/staff-daily-performance', cacheMiddleware(10), async (req, res) =>
       }
     });
 
+    // 6c. Group foreclosed schedules by loan_id into ONE summary row per loan on selected IST date
+    const foreclosedByLoanToday = {};
+    foreclosedTodayRows.forEach(s => {
+      const meta = resolveScheduleMeta(s);
+      const loanKey = String(meta.resolvedLoanId || `${s.member_id}_${s.center_id}`);
+      if (!foreclosedByLoanToday[loanKey]) {
+        foreclosedByLoanToday[loanKey] = {
+          loanId: meta.resolvedLoanId,
+          meta,
+          rows: []
+        };
+      }
+      foreclosedByLoanToday[loanKey].rows.push(s);
+    });
+
+    const processedForeclosureLoanIds = new Set();
+
+    Object.values(foreclosedByLoanToday).forEach(({ loanId, meta, rows }) => {
+      rows.sort((a, b) => (a.week_number || 0) - (b.week_number || 0));
+      const first = rows[0];
+      const fc = loanId ? foreclosureByLoanId[String(loanId)] : null;
+      const centerInfo = centerToStaff[first.center_id];
+      const sid = centerInfo?.staff_id || fc?.foreclosed_by_staff_id;
+      if (!sid || !staffMap[sid]) return;
+
+      if (loanId) processedForeclosureLoanIds.add(String(loanId));
+
+      const pendingRowIds = rows.filter(r => r.status === 'Paid' || r.status === 'Partial').map(r => r.id);
+      if (pendingRowIds.length > 0) {
+        staffMap[sid].pending_receive_ids.push(...pendingRowIds);
+      }
+
+      const rowCollectedSum = rows.reduce((sum, r) => sum + (Number(r.collected_amount) || 0), 0);
+      const netPaid = fc?.net_settlement_paid ?? rowCollectedSum;
+      const waiverPct = fc?.waiver_percentage ?? parseWaiverPctFromPlanName(first.plan_name);
+      const waiverAmt = fc?.waiver_amount ?? 0;
+      const remainingEmiGross = fc?.remaining_emi_gross ?? (netPaid + waiverAmt);
+      const excludedSaving = fc?.excluded_saving_amount ?? 0;
+      const latePenalty = fc?.late_penalty_amount ?? 0;
+      const weekNums = fc?.foreclosed_week_numbers?.length
+        ? fc.foreclosed_week_numbers
+        : rows.map(r => r.week_number).filter(n => n != null);
+      const allReceived = rows.every(r => r.status === 'Received');
+      const managerStatus = allReceived ? 'VERIFIED' : (fc?.manager_status || 'PENDING_VERIFICATION');
+
+      staffMap[sid].foreclosure_collected += netPaid;
+      staffMap[sid].foreclosure_bills_count += 1;
+      staffMap[sid].foreclosure_bills.push({
+        loan_id: loanId,
+        member_id: fc?.member_id || meta.resolvedMemberId,
+        member_no: fc?.member_no || meta.resolvedMemberNo,
+        member_name: fc?.member_name || first.member_name,
+        center_id: fc?.center_id || first.center_id,
+        center_name: fc?.center_name || centerInfo?.center_name || first.center_name || 'Unknown',
+        amount_sanctioned: fc?.amount_sanctioned || meta.totalLoan || 0,
+        scheme_name: fc?.scheme_name || meta.matchedLoan?.scheme_name || first.plan_name,
+        is_saving_plan: fc?.is_saving_plan ?? Boolean(meta.matchedLoan?.is_saving_plan),
+        total_weeks: fc?.total_weeks || 0,
+        paid_weeks_before: fc?.paid_weeks_before || 0,
+        foreclosed_weeks_count: fc?.foreclosed_weeks_count || rows.length,
+        foreclosed_week_numbers: weekNums,
+        remaining_emi_gross: remainingEmiGross,
+        excluded_saving_amount: excludedSaving,
+        late_penalty_amount: latePenalty,
+        gross_settlement_amount: fc?.gross_settlement_amount ?? (remainingEmiGross + latePenalty),
+        waiver_percentage: waiverPct,
+        waiver_amount: waiverAmt,
+        net_settlement_paid: netPaid,
+        existing_saving_balance: fc?.existing_saving_balance ?? 0,
+        payment_mode: fc?.payment_mode || 'Cash',
+        remarks: fc?.remarks || null,
+        foreclosed_by_staff_id: fc?.foreclosed_by_staff_id || sid,
+        foreclosed_by_name: fc?.foreclosed_by_name || staffMap[sid].staff_name,
+        foreclosed_at: fc?.foreclosed_at || first.approved_at,
+        manager_status: managerStatus,
+        verified_by: fc?.verified_by || null,
+        verified_by_name: fc?.verified_by_name || null,
+        verified_at: fc?.verified_at || null,
+        manager_remarks: fc?.manager_remarks || null,
+        status: allReceived ? 'Received' : 'Paid',
+        schedule_ids: rows.map(r => r.id)
+      });
+    });
+
+    // Also include any foreclosure record on this IST date that wasn't already covered by schedules
+    foreclosureRecords.forEach(fc => {
+      if (!fc.loan_id || processedForeclosureLoanIds.has(String(fc.loan_id))) return;
+      if (fc.foreclosed_date_ist !== date) return;
+      const centerInfo = fc.center_id ? centerToStaff[fc.center_id] : null;
+      const sid = centerInfo?.staff_id || fc.foreclosed_by_staff_id;
+      if (!sid || !staffMap[sid]) return;
+
+      const netPaid = Number(fc.net_settlement_paid) || 0;
+      staffMap[sid].foreclosure_collected += netPaid;
+      staffMap[sid].foreclosure_bills_count += 1;
+      staffMap[sid].foreclosure_bills.push({
+        ...fc,
+        status: fc.manager_status === 'VERIFIED' ? 'Received' : 'Paid'
+      });
+    });
+
     // 7. Format result
     const result = Object.values(staffMap)
-      .filter(s => s.target > 0 || s.od_collected > 0 || s.advance_collected > 0)
+      .filter(s => s.target > 0 || s.od_collected > 0 || s.advance_collected > 0 || s.foreclosure_collected > 0)
       .map(s => {
         const regularPrincipal = Math.max(0, s.collected - s.regular_penalty);
         const totalPenalty = s.regular_penalty + s.od_penalty;
-        const totalCollected = s.collected + s.od_collected + s.advance_collected;
-        const totalBillsEntered = s.regular_paid_bills + s.od_bills_count + s.advance_bills_count;
+        // Cash tally equation: Regular EMI + Regular Savings + OD EMI + Advance EMI + Penalty + Foreclosure Settlement = Total Cash
+        const totalCollected =
+          s.regular_emi_collected +
+          s.regular_saving_collected +
+          s.od_emi_collected +
+          s.advance_emi_collected +
+          totalPenalty +
+          s.foreclosure_collected;
+        const totalBillsEntered = s.regular_paid_bills + s.od_bills_count + s.advance_bills_count + s.foreclosure_bills_count;
         return {
           staff_id: s.staff_id,
           staff_name: s.staff_name,
@@ -1971,12 +2194,21 @@ app.get('/api/staff-daily-performance', cacheMiddleware(10), async (req, res) =>
           target: s.target,
           collected: s.collected,
           regular_collected: regularPrincipal,
+          regular_emi_collected: s.regular_emi_collected,
+          regular_saving_only: s.regular_saving_only,
+          regular_saving_collected: s.regular_saving_collected,
           regular_penalty: s.regular_penalty,
           od_emi_collected: s.od_emi_collected,
+          od_saving_collected: s.od_saving_collected,
           od_penalty: s.od_penalty,
           od_collected: s.od_collected,
+          advance_emi_collected: s.advance_emi_collected,
+          advance_saving_collected: s.advance_saving_collected,
           advance_collected: s.advance_collected,
           advance_bills_count: s.advance_bills_count,
+          foreclosure_collected: s.foreclosure_collected,
+          foreclosure_bills_count: s.foreclosure_bills_count,
+          foreclosure_bills: s.foreclosure_bills,
           total_penalty: totalPenalty,
           total_collected: totalCollected,
           regular_total_bills: s.regular_total_bills,
@@ -2028,13 +2260,31 @@ app.get('/api/savings', cacheMiddleware(10), async (req, res) => {
     const loanIds = loans.map(l => l.id);
     const memberIds = loans.map(l => l.member_id).filter(Boolean);
 
-    const [staffRes, centersRes, schedulesRes, ledgerRes, membersRes] = await Promise.all([
+    const [staffRes, centersRes, schedulesRes, ledgerRes, membersRes, foreclosuresData] = await Promise.all([
       supabase.from('staff').select('staff_id, branch, name'),
       supabase.from('centers').select('id, name, staff_id'),
-      supabase.from('collection_schedules').select('id, member_id, week_number, amount, status, scheduled_date').in('member_id', loanIds),
+      (async () => {
+        let r = await supabase
+          .from('collection_schedules')
+          .select('id, loan_id, member_id, week_number, amount, saving_amount, plan_name, status, scheduled_date')
+          .or(`loan_id.in.(${loanIds.join(',')}),member_id.in.(${loanIds.join(',')})`);
+        if (r.error && isMissingTableOrColError(r.error)) {
+          r = await supabase
+            .from('collection_schedules')
+            .select('id, member_id, week_number, amount, status, scheduled_date')
+            .in('member_id', loanIds);
+        }
+        return r;
+      })(),
       supabase.from('member_savings').select('*').in('loan_id', loanIds).order('created_at', { ascending: false }),
-      memberIds.length > 0 ? supabase.from('members').select('id, member_no').in('id', memberIds) : Promise.resolve({ data: [] })
+      memberIds.length > 0 ? supabase.from('members').select('id, member_no').in('id', memberIds) : Promise.resolve({ data: [] }),
+      fetchForeclosuresData({ syncIfTableExists: false }).catch(() => ({ records: [] }))
     ]);
+
+    const foreclosureByLoanId = {};
+    (foreclosuresData.records || []).forEach(fc => {
+      if (fc.loan_id) foreclosureByLoanId[String(fc.loan_id)] = fc;
+    });
 
     const memberNoMap = {};
     (membersRes?.data || []).forEach(m => {
@@ -2055,7 +2305,7 @@ app.get('/api/savings', cacheMiddleware(10), async (req, res) => {
 
     const schedulesByLoan = {};
     (schedulesRes.data || []).forEach(s => {
-      const key = String(s.member_id);
+      const key = String(s.loan_id || s.member_id);
       if (!schedulesByLoan[key]) schedulesByLoan[key] = [];
       schedulesByLoan[key].push(s);
     });
@@ -2077,18 +2327,26 @@ app.get('/api/savings', cacheMiddleware(10), async (req, res) => {
       const branch = sid ? (staffBranchMap[String(sid).trim().toLowerCase()] || 'N/A') : 'N/A';
       const schs = schedulesByLoan[String(l.id)] || [];
       const ledger = ledgerByLoan[String(l.id)] || [];
+      const fc = foreclosureByLoanId[String(l.id)] || null;
+      const isForeclosedLoan = l.status === 'CLOSED' || Boolean(fc);
 
-      const receivedWeeks = schs.filter(s => s.status === 'Received').length;
+      // Only count non-foreclosed Received weeks with saving > 0 (future foreclosed weeks have saving_amount = 0)
+      const receivedWeeks = schs.filter(s => {
+        if (s.status !== 'Received') return false;
+        if (isForeclosedSchedule(s, foreclosureByLoanId)) return false;
+        if (s.saving_amount !== null && s.saving_amount !== undefined && Number(s.saving_amount) === 0) return false;
+        return true;
+      }).length;
       const savingPerWeek = Number(l.saving_per_week) || 100;
       const stpAmount = l.stp_amount !== undefined && l.stp_amount !== null ? Number(l.stp_amount) : 150;
 
-      // Compute from ledger if available, else derive from Received weeks
+      // Compute from ledger if available, else derive from Received non-foreclosed weeks
       const ledgerStp = ledger.filter(e => e.transaction_type === 'STP').reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
       const ledgerWeekly = ledger.filter(e => e.transaction_type === 'WEEKLY_SAVING').reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
       const ledgerWithdrawn = ledger.filter(e => e.transaction_type === 'WITHDRAWAL').reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
 
       const effectiveStp = ledgerStp > 0 ? ledgerStp : stpAmount;
-      const effectiveWeeklySaving = ledgerWeekly > 0 ? ledgerWeekly : (receivedWeeks * savingPerWeek);
+      const effectiveWeeklySaving = ledger.length > 0 ? ledgerWeekly : (receivedWeeks * savingPerWeek);
       const effectiveBalance = Math.max(0, effectiveWeeklySaving - ledgerWithdrawn);
 
       totalStp += effectiveStp;
@@ -2111,6 +2369,13 @@ app.get('/api/savings', cacheMiddleware(10), async (req, res) => {
         scheme_name: l.scheme_name || (Number(l.amount_sanctioned) === 15000 ? '₹15,000 (Saving)' : Number(l.amount_sanctioned) === 13000 ? '₹13,000 (Saving)' : '₹10,000 (Saving)'),
         amount_sanctioned: Number(l.amount_sanctioned) || 10000,
         status: l.status,
+        is_foreclosed: isForeclosedLoan,
+        foreclosure_info: fc ? {
+          waiver_percentage: fc.waiver_percentage,
+          excluded_saving_amount: fc.excluded_saving_amount,
+          foreclosed_at: fc.foreclosed_at,
+          manager_status: fc.manager_status
+        } : null,
         stp_amount: effectiveStp,
         saving_per_week: savingPerWeek,
         total_weeks: schs.length || (Number(l.amount_sanctioned) === 15000 ? 25 : Number(l.amount_sanctioned) === 13000 ? 20 : 15),

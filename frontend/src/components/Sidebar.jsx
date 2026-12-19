@@ -1,9 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { 
-  FaSignOutAlt, FaChartLine, FaUsers, FaFileInvoiceDollar, 
-  FaCalendarAlt, FaFingerprint, FaTimes, FaHistory,
-  FaMoneyBillWave, FaExclamationCircle, FaFileContract, FaPiggyBank
+  FaSignOutAlt, FaChartLine, FaUsers, FaFingerprint, FaTimes, FaHistory,
+  FaMoneyBillWave, FaExclamationCircle, FaFileContract, FaPiggyBank, FaGavel
 } from 'react-icons/fa';
 import { API_URL } from '../config';
 
@@ -11,7 +10,7 @@ export default function Sidebar({ isSidebarOpen, setIsSidebarOpen, refreshKey })
   const navigate = useNavigate();
   const location = useLocation();
   const [counts, setCounts] = useState({ 
-    loans: 0, schedules: 0, collections: 0, pendingAmount: 0, pendingReceipts: 0 
+    collections: 0, pendingAmount: 0, pendingReceipts: 0, pendingForeclosures: 0
   });
   const [loading, setLoading] = useState(true);
 
@@ -21,11 +20,10 @@ export default function Sidebar({ isSidebarOpen, setIsSidebarOpen, refreshKey })
       const data = await res.json();
       if (res.ok) {
         setCounts({
-          loans: data.pendingSanctionCount || 0,
-          schedules: data.pendingScheduleCount || 0,
           collections: data.pendingCollectionCount || 0,
           pendingAmount: data.unpaidAmount || 0,
-          pendingReceipts: data.pendingReceiptCount || 0
+          pendingReceipts: data.pendingReceiptCount || 0,
+          pendingForeclosures: data.pendingForeclosureCount || 0
         });
       }
     } catch (err) { 
@@ -35,18 +33,17 @@ export default function Sidebar({ isSidebarOpen, setIsSidebarOpen, refreshKey })
     }
   };
 
-  // Re-fetch whenever refreshKey changes (triggered by parent after approve)
-  // Also do optimistic update: immediately decrement loans count
+  // Re-fetch whenever refreshKey changes (triggered by parent after verify/receive)
   const isFirstMount = React.useRef(true);
   useEffect(() => {
     if (isFirstMount.current) {
       isFirstMount.current = false;
       return; // initial mount - skip, the interval effect handles it
     }
-    // Optimistic update: immediately reduce loans count by 1
-    setCounts(prev => ({ ...prev, loans: Math.max(0, prev.loans - 1) }));
-    // Then fetch fresh data from API after a short delay
-    const timer = setTimeout(() => fetchCounts(), 800);
+    if (location.pathname === '/foreclosures') {
+      setCounts(prev => ({ ...prev, pendingForeclosures: Math.max(0, prev.pendingForeclosures - 1) }));
+    }
+    const timer = setTimeout(() => fetchCounts(), 600);
     return () => clearTimeout(timer);
   }, [refreshKey]);
 
@@ -63,26 +60,6 @@ export default function Sidebar({ isSidebarOpen, setIsSidebarOpen, refreshKey })
       icon: <FaChartLine />, 
       path: '/dashboard',
       color: 'indigo'
-    },
-    { 
-      id: 'loans', 
-      label: 'Amount Approval', 
-      icon: <FaFileInvoiceDollar />, 
-      path: '/loans', 
-      badge: 'loans', 
-      badgeLabel: (v) => `${v} Centers`,
-      badgeColor: 'amber',
-      urgency: (v) => v > 0
-    },
-    { 
-      id: 'schedule', 
-      label: 'Schedule Date', 
-      icon: <FaCalendarAlt />, 
-      path: '/schedule-date', 
-      badge: 'schedules', 
-      badgeLabel: (v) => `${v} Pending`,
-      badgeColor: 'indigo',
-      urgency: (v) => v > 0
     },
     { 
       id: 'collections', 
@@ -110,6 +87,16 @@ export default function Sidebar({ isSidebarOpen, setIsSidebarOpen, refreshKey })
       icon: <FaPiggyBank />, 
       path: '/savings',
       color: 'emerald'
+    },
+    { 
+      id: 'foreclosures', 
+      label: 'Force Closures', 
+      icon: <FaGavel />, 
+      path: '/foreclosures',
+      badge: 'pendingForeclosures',
+      badgeLabel: (v) => `${v} Pending`,
+      badgeColor: 'amber',
+      urgency: (v) => v > 0
     },
     { 
       id: 'staffs', 
@@ -160,23 +147,17 @@ export default function Sidebar({ isSidebarOpen, setIsSidebarOpen, refreshKey })
         </div>
 
         {/* Live Status Summary */}
-        {!loading && (counts.loans > 0 || counts.schedules > 0 || counts.collections > 0) && (
+        {!loading && (counts.collections > 0 || counts.pendingForeclosures > 0) && (
           <div className="mb-6 bg-amber-500/5 border border-amber-500/15 rounded-2xl p-3">
             <div className="flex items-center gap-2 mb-2">
               <span className="w-2 h-2 bg-amber-400 rounded-full animate-pulse"></span>
               <span className="text-[9px] font-black text-amber-400 uppercase tracking-widest">Live Alerts</span>
             </div>
             <div className="space-y-1">
-              {counts.loans > 0 && (
+              {counts.pendingForeclosures > 0 && (
                 <div className="flex items-center justify-between">
-                  <span className="text-[10px] text-slate-400 font-semibold">Amount Approval</span>
-                  <span className="text-[10px] font-black text-amber-400">{counts.loans} Centers Ready</span>
-                </div>
-              )}
-              {counts.schedules > 0 && (
-                <div className="flex items-center justify-between">
-                  <span className="text-[10px] text-slate-400 font-semibold">Schedule Pending</span>
-                  <span className="text-[10px] font-black text-indigo-400">{counts.schedules} Centers</span>
+                  <span className="text-[10px] text-slate-400 font-semibold">Force Closures</span>
+                  <span className="text-[10px] font-black text-amber-400">{counts.pendingForeclosures} Verify</span>
                 </div>
               )}
               {counts.collections > 0 && (

@@ -73,9 +73,15 @@ export default function PendingCollections() {
     return new Date().toISOString().split('T')[0];
   }, []);
 
-  // Filter raw schedules that are unpaid (status !== Received & status !== Paid) and due up to today
+  // Filter raw schedules that are unpaid (status !== Received & status !== Paid), not foreclosed, and due up to today
   const pendingSchedules = useMemo(() => {
-    return schedules.filter(s => s.status !== 'Received' && s.status !== 'Paid' && s.scheduled_date <= todayStr);
+    return schedules.filter(s =>
+      s.status !== 'Received' &&
+      s.status !== 'Paid' &&
+      !s.is_foreclosed &&
+      !String(s.plan_name || '').toUpperCase().startsWith('FORECLOSED') &&
+      s.scheduled_date <= todayStr
+    );
   }, [schedules, todayStr]);
 
   // Group raw pending schedules by Member ID / Member Name

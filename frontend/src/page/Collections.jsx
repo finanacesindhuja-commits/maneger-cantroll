@@ -2,10 +2,12 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   FaCalendarAlt, FaCheckCircle, FaUserCircle, FaBars,
-  FaChevronDown, FaChevronUp, FaSync, FaUsers, FaReceipt, FaExclamationTriangle
+  FaChevronDown, FaChevronUp, FaSync, FaUsers, FaReceipt, FaExclamationTriangle,
+  FaGavel, FaBan, FaArrowRight, FaTimes
 } from 'react-icons/fa';
 import { API_URL } from '../config';
 import Sidebar from '../components/Sidebar';
+import { COLLECTION_API_URL, formatWeekRanges, formatInr } from '../utils/foreclosureHelpers';
 
 const getIstToday = () => new Date(Date.now() + 330 * 60000).toISOString().split('T')[0];
 
@@ -13,6 +15,7 @@ export default function Collections() {
   const navigate = useNavigate();
   const role = localStorage.getItem('role');
   const staffId = localStorage.getItem('staffId');
+  const userName = localStorage.getItem('name');
   const branch = localStorage.getItem('branch');
 
   if (role !== 'Manager') {
@@ -32,6 +35,10 @@ export default function Collections() {
   const [loading, setLoading] = useState(true);
   const [receivingStaffId, setReceivingStaffId] = useState(null);
   const [performance, setPerformance] = useState([]);
+  const [verifyModalFc, setVerifyModalFc] = useState(null);
+  const [verifyRemarks, setVerifyRemarks] = useState('');
+  const [verifyingLoanId, setVerifyingLoanId] = useState(null);
+  const [sidebarRefreshKey, setSidebarRefreshKey] = useState(0);
 
   const fetchPerformance = useCallback(async (date, silent = false) => {
     if (!silent) setLoading(true);
@@ -70,7 +77,10 @@ export default function Collections() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       });
-      if (res.ok) fetchPerformance(monitorDate);
+      if (res.ok) {
+        fetchPerformance(monitorDate);
+        setSidebarRefreshKey(k => k + 1);
+      }
     } catch (err) {
       console.error('Staff accept error:', err);
     } finally {
@@ -78,11 +88,53 @@ export default function Collections() {
     }
   };
 
+  const handleVerifyForeclosure = async () => {
+    if (!verifyModalFc?.loan_id) return;
+    const loanId = verifyModalFc.loan_id;
+    setVerifyingLoanId(loanId);
+    const payload = {
+      verifiedBy: staffId || 'Manager',
+      verifiedByName: userName || staffId || 'Manager',
+      managerRemarks: verifyRemarks.trim() || null
+    };
+    try {
+      let res = await fetch(`${API_URL}/api/foreclosures/${loanId}/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      if (res.status === 404) {
+        res = await fetch(`${COLLECTION_API_URL}/api/foreclosures/${loanId}/verify`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+      }
+      if (res.ok) {
+        setVerifyModalFc(null);
+        setVerifyRemarks('');
+        fetchPerformance(monitorDate);
+        setSidebarRefreshKey(k => k + 1);
+      } else {
+        const errData = await res.json().catch(() => ({}));
+        alert('Verify failed: ' + (errData.error || 'Server error'));
+      }
+    } catch (err) {
+      console.error('Verify foreclosure error:', err);
+      alert('Failed to verify foreclosure.');
+    } finally {
+      setVerifyingLoanId(null);
+    }
+  };
+
   const totalTarget = performance.reduce((s, p) => s + (p.target || 0), 0);
+  const totalRegularEmi = performance.reduce((s, p) => s + (p.regular_emi_collected ?? p.regular_collected ?? p.collected ?? 0), 0);
+  const totalRegularSaving = performance.reduce((s, p) => s + (p.regular_saving_collected || 0), 0);
   const totalRegularCollected = performance.reduce((s, p) => s + (p.regular_collected ?? p.collected ?? 0), 0);
   const totalOdEmi = performance.reduce((s, p) => s + (p.od_emi_collected || 0), 0);
-  const totalAdvance = performance.reduce((s, p) => s + (p.advance_collected || 0), 0);
+  const totalAdvanceEmi = performance.reduce((s, p) => s + (p.advance_emi_collected ?? p.advance_collected ?? 0), 0);
   const totalPenalty = performance.reduce((s, p) => s + (p.total_penalty ?? p.od_penalty ?? 0), 0);
+  const totalForeclosureCollected = performance.reduce((s, p) => s + (p.foreclosure_collected || 0), 0);
   const grandTotalCollected = performance.reduce((s, p) => s + (p.total_collected ?? p.collected ?? 0), 0);
   const totalPending = performance.reduce((s, p) => s + (p.pending || 0), 0);
 
@@ -90,7 +142,8 @@ export default function Collections() {
   const totalRegularPaidBills = performance.reduce((s, p) => s + (p.regular_paid_bills || 0), 0);
   const totalOdBills = performance.reduce((s, p) => s + (p.od_bills_count || 0), 0);
   const totalAdvanceBills = performance.reduce((s, p) => s + (p.advance_bills_count || 0), 0);
-  const totalBillsEntered = totalRegularPaidBills + totalOdBills + totalAdvanceBills;
+  const totalForeclosureBills = performance.reduce((s, p) => s + (p.foreclosure_bills_count || 0), 0);
+  const totalBillsEntered = totalRegularPaidBills + totalOdBills + totalAdvanceBills + totalForeclosureBills;
 
   const overallEfficiency = totalTarget > 0
     ? Math.round((performance.reduce((s, p) => s + (p.collected || 0), 0) / totalTarget) * 100)
@@ -147,10 +200,15 @@ export default function Collections() {
         <div className="sm:text-right">
           <p className="text-sm font-black text-white">₹{b.collected.toLocaleString()}</p>
           {isAdvance ? (
-            <p className="text-[10px] font-bold text-cyan-400">Advance EMI</p>
+            <p className="text-[10px] font-bold text-cyan-400">
+              Advance EMI {b.saving_amount > 0 ? `₹${(b.emi_collected ?? (b.collected - b.saving_amount)).toLocaleString()} + Saving ₹${b.saving_amount.toLocaleString()}` : ''}
+            </p>
           ) : (
             <p className="text-[10px] font-bold text-slate-400">
               OD EMI <span className="text-amber-400">₹{b.emi_collected.toLocaleString()}</span>
+              {b.saving_amount > 0 && (
+                <> + Saving <span className="text-emerald-400">₹{b.saving_amount.toLocaleString()}</span></>
+              )}
               {b.penalty > 0 && (
                 <> + Penalty <span className="text-rose-400">₹{b.penalty.toLocaleString()}</span></>
               )}
@@ -225,7 +283,7 @@ export default function Collections() {
         />
       )}
 
-      <Sidebar isSidebarOpen={isSidebarOpen} setIsSidebarOpen={setIsSidebarOpen} />
+      <Sidebar isSidebarOpen={isSidebarOpen} setIsSidebarOpen={setIsSidebarOpen} refreshKey={sidebarRefreshKey} />
 
       <main className="flex-1 lg:ml-72 p-4 md:p-8 min-w-0">
 
@@ -277,7 +335,9 @@ export default function Collections() {
             <span className="inline-flex items-center gap-2 text-[10px] font-black uppercase tracking-wider px-3 py-2 rounded-xl bg-white/[0.04] border border-white/10 text-slate-300">
               <FaReceipt className="text-indigo-400" />
               Total Bills Entered: <span className="text-white">{totalBillsEntered}</span>
-              <span className="text-slate-500">({totalRegularPaidBills} Reg + {totalOdBills} OD{totalAdvanceBills > 0 ? ` + ${totalAdvanceBills} Adv` : ''})</span>
+              <span className="text-slate-500">
+                ({totalRegularPaidBills} Reg + {totalOdBills} OD{totalAdvanceBills > 0 ? ` + ${totalAdvanceBills} Adv` : ''}{totalForeclosureBills > 0 ? ` + ${totalForeclosureBills} FC` : ''})
+              </span>
             </span>
             <span className="inline-flex items-center gap-2 text-[10px] font-black uppercase tracking-wider px-3 py-2 rounded-xl bg-red-500/10 border border-red-500/20 text-red-300">
               Regular Pending: ₹{totalPending.toLocaleString()}
@@ -289,56 +349,88 @@ export default function Collections() {
           </div>
         </div>
 
-        {/* KPI Cards: Target | Regular | OD | Penalty | Advance | Grand Total Cash */}
-        <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-4 mb-8">
-          {/* 1. Today Target */}
-          <div className="bg-white/[0.04] border border-white/10 rounded-3xl p-5 relative overflow-hidden">
-            <div className="absolute -right-6 -top-6 w-20 h-20 bg-slate-500/10 rounded-full blur-2xl" />
-            <p className="text-[10px] text-slate-400 font-black uppercase tracking-widest mb-1">Regular Target</p>
-            <h3 className="text-2xl font-black text-white tracking-tighter">₹{totalTarget.toLocaleString()}</h3>
-            <p className="text-[9px] text-slate-500 uppercase font-bold mt-2">{totalRegularScheduledBills} Bills Scheduled</p>
+        {/* Daily Cash Tally KPI Cards: Regular EMI | Regular Savings | OD + Penalty | Advance EMI | Foreclosure Settlement | Grand Total Cash */}
+        <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-4 mb-4">
+          {/* 1. Regular EMI */}
+          <div className="bg-white/[0.04] border border-sky-500/20 rounded-3xl p-5 relative overflow-hidden">
+            <div className="absolute -right-6 -top-6 w-20 h-20 bg-sky-500/10 rounded-full blur-2xl" />
+            <p className="text-[10px] text-sky-400 font-black uppercase tracking-widest mb-1">Regular EMI</p>
+            <h3 className="text-2xl font-black text-sky-400 tracking-tighter">₹{totalRegularEmi.toLocaleString()}</h3>
+            <p className="text-[9px] text-slate-400 uppercase font-bold mt-2">
+              {totalRegularPaidBills}/{totalRegularScheduledBills} Bills • {overallEfficiency}% of ₹{totalTarget.toLocaleString()}
+            </p>
           </div>
 
-          {/* 2. Regular Collection */}
+          {/* 2. Regular Savings */}
           <div className="bg-white/[0.04] border border-emerald-500/20 rounded-3xl p-5 relative overflow-hidden">
             <div className="absolute -right-6 -top-6 w-20 h-20 bg-emerald-500/10 rounded-full blur-2xl" />
-            <p className="text-[10px] text-emerald-400 font-black uppercase tracking-widest mb-1">Regular Collection</p>
-            <h3 className="text-2xl font-black text-emerald-400 tracking-tighter">₹{totalRegularCollected.toLocaleString()}</h3>
-            <p className="text-[9px] text-emerald-400/70 uppercase font-bold mt-2">{totalRegularPaidBills} / {totalRegularScheduledBills} Bills • {overallEfficiency}%</p>
+            <p className="text-[10px] text-emerald-400 font-black uppercase tracking-widest mb-1">Regular Savings</p>
+            <h3 className="text-2xl font-black text-emerald-400 tracking-tighter">₹{totalRegularSaving.toLocaleString()}</h3>
+            <p className="text-[9px] text-emerald-400/70 uppercase font-bold mt-2">Active Saving Bills Only</p>
           </div>
 
-          {/* 3. OD Collection */}
+          {/* 3. OD + Penalty */}
           <div className="bg-white/[0.04] border border-amber-500/20 rounded-3xl p-5 relative overflow-hidden">
             <div className="absolute -right-6 -top-6 w-20 h-20 bg-amber-500/10 rounded-full blur-2xl" />
-            <p className="text-[10px] text-amber-400 font-black uppercase tracking-widest mb-1">OD Collection</p>
-            <h3 className="text-2xl font-black text-amber-400 tracking-tighter">₹{totalOdEmi.toLocaleString()}</h3>
-            <p className="text-[9px] text-amber-400/70 uppercase font-bold mt-2">{totalOdBills} OD Bills Recovered</p>
+            <p className="text-[10px] text-amber-400 font-black uppercase tracking-widest mb-1">OD + Penalty</p>
+            <h3 className="text-2xl font-black text-amber-400 tracking-tighter">₹{(totalOdEmi + totalPenalty).toLocaleString()}</h3>
+            <p className="text-[9px] text-slate-400 uppercase font-bold mt-2">
+              OD ₹{totalOdEmi.toLocaleString()} + Pen ₹{totalPenalty.toLocaleString()}
+            </p>
           </div>
 
-          {/* 4. Penalty */}
-          <div className="bg-white/[0.04] border border-rose-500/20 rounded-3xl p-5 relative overflow-hidden">
-            <div className="absolute -right-6 -top-6 w-20 h-20 bg-rose-500/10 rounded-full blur-2xl" />
-            <p className="text-[10px] text-rose-400 font-black uppercase tracking-widest mb-1">Penalty (Late Fee)</p>
-            <h3 className="text-2xl font-black text-rose-400 tracking-tighter">₹{totalPenalty.toLocaleString()}</h3>
-            <p className="text-[9px] text-rose-400/70 uppercase font-bold mt-2">Late Charges Collected</p>
-          </div>
-
-          {/* 5. Advance Collection */}
+          {/* 4. Advance EMI */}
           <div className="bg-white/[0.04] border border-cyan-500/20 rounded-3xl p-5 relative overflow-hidden">
             <div className="absolute -right-6 -top-6 w-20 h-20 bg-cyan-500/10 rounded-full blur-2xl" />
-            <p className="text-[10px] text-cyan-400 font-black uppercase tracking-widest mb-1">Advance Collection</p>
-            <h3 className="text-2xl font-black text-cyan-400 tracking-tighter">₹{totalAdvance.toLocaleString()}</h3>
+            <p className="text-[10px] text-cyan-400 font-black uppercase tracking-widest mb-1">Advance EMI</p>
+            <h3 className="text-2xl font-black text-cyan-400 tracking-tighter">₹{totalAdvanceEmi.toLocaleString()}</h3>
             <p className="text-[9px] text-cyan-400/70 uppercase font-bold mt-2">{totalAdvanceBills} Future Bills Early</p>
           </div>
 
-          {/* 6. Grand Total Cash (Regular + OD + Penalty + Advance) */}
+          {/* 5. Foreclosure Settlement (EMI Only) */}
+          <div
+            onClick={() => navigate('/foreclosures')}
+            className="bg-white/[0.04] border border-rose-500/25 hover:border-amber-400/50 rounded-3xl p-5 relative overflow-hidden cursor-pointer transition-all"
+            title="View Force Closures Audit"
+          >
+            <div className="absolute -right-6 -top-6 w-20 h-20 bg-rose-500/10 rounded-full blur-2xl" />
+            <p className="text-[10px] text-rose-400 font-black uppercase tracking-widest mb-1">Foreclosure (EMI Only)</p>
+            <h3 className="text-2xl font-black text-amber-300 tracking-tighter">₹{totalForeclosureCollected.toLocaleString()}</h3>
+            <p className="text-[9px] text-rose-300/80 uppercase font-bold mt-2">
+              {totalForeclosureBills} Force Closure{totalForeclosureBills === 1 ? '' : 's'} • No Saving
+            </p>
+          </div>
+
+          {/* 6. Grand Total Physical Cash */}
           <div className="bg-gradient-to-br from-indigo-600 to-purple-700 rounded-3xl p-5 shadow-xl shadow-indigo-500/20 relative overflow-hidden">
             <div className="absolute -right-6 -top-6 w-24 h-24 bg-white/10 rounded-full blur-2xl" />
-            <p className="text-[10px] text-white/80 font-black uppercase tracking-widest mb-1">Total Cash (All)</p>
+            <p className="text-[10px] text-white/80 font-black uppercase tracking-widest mb-1">Total Cash Tally</p>
             <h3 className="text-2xl font-black text-white tracking-tighter">₹{grandTotalCollected.toLocaleString()}</h3>
             <p className="text-[9px] text-white/75 uppercase font-bold mt-2">
-              Reg + OD + Pen + Adv • {totalBillsEntered} Bills
+              100% Physical Cash • {totalBillsEntered} Bills
             </p>
+          </div>
+        </div>
+
+        {/* Daily Cash Tally Reconciliation Strip */}
+        <div className="mb-8 bg-white/[0.02] border border-white/10 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-[10px] font-bold">
+          <span className="text-slate-400 uppercase tracking-widest font-black">Daily Cash Tally:</span>
+          <div className="flex flex-wrap items-center gap-2 text-slate-300">
+            <span className="px-2.5 py-1 rounded-lg bg-sky-500/10 border border-sky-500/20 text-sky-300">Regular EMI: ₹{totalRegularEmi.toLocaleString()}</span>
+            <span className="text-slate-600">+</span>
+            <span className="px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-300">Regular Savings: ₹{totalRegularSaving.toLocaleString()}</span>
+            <span className="text-slate-600">+</span>
+            <span className="px-2.5 py-1 rounded-lg bg-amber-500/10 border border-amber-500/20 text-amber-300">OD + Pen: ₹{(totalOdEmi + totalPenalty).toLocaleString()}</span>
+            {totalAdvanceEmi > 0 && (
+              <>
+                <span className="text-slate-600">+</span>
+                <span className="px-2.5 py-1 rounded-lg bg-cyan-500/10 border border-cyan-500/20 text-cyan-300">Adv EMI: ₹{totalAdvanceEmi.toLocaleString()}</span>
+              </>
+            )}
+            <span className="text-slate-600">+</span>
+            <span className="px-2.5 py-1 rounded-lg bg-rose-500/10 border border-rose-500/25 text-amber-300">Foreclosure Settlement (EMI Only): ₹{totalForeclosureCollected.toLocaleString()}</span>
+            <span className="text-slate-500">=</span>
+            <span className="px-3 py-1 rounded-lg bg-indigo-500/20 border border-indigo-500/30 text-white font-black">₹{grandTotalCollected.toLocaleString()}</span>
           </div>
         </div>
 
@@ -350,8 +442,8 @@ export default function Collections() {
           <div className="hidden md:grid md:min-w-[840px] grid-cols-[minmax(190px,2.2fr)_minmax(110px,1.2fr)_minmax(115px,1.3fr)_minmax(130px,1.5fr)_minmax(115px,1.3fr)_minmax(140px,1.5fr)] gap-4 px-6 lg:px-8 py-4 border-b border-white/5 bg-white/[0.01] items-center">
             <div className="text-[10px] font-black text-slate-500 uppercase tracking-widest">Staff</div>
             <div className="text-[10px] font-black text-slate-500 uppercase tracking-widest text-center">Bills Today</div>
-            <div className="text-[10px] font-black text-slate-500 uppercase tracking-widest text-right">Regular</div>
-            <div className="text-[10px] font-black text-slate-500 uppercase tracking-widest text-right">OD + Penalty</div>
+            <div className="text-[10px] font-black text-slate-500 uppercase tracking-widest text-right">Reg EMI + Saving</div>
+            <div className="text-[10px] font-black text-slate-500 uppercase tracking-widest text-right">OD / Pen / FC</div>
             <div className="text-[10px] font-black text-indigo-400 uppercase tracking-widest text-right">Total Cash</div>
             <div className="text-[10px] font-black text-slate-500 uppercase tracking-widest text-right">Action</div>
           </div>
@@ -374,25 +466,32 @@ export default function Collections() {
                 const allRegularMembers = (staff.centers || []).flatMap(c => c.members || []);
                 const odBills = staff.od_bills || [];
                 const advanceBills = staff.advance_bills || [];
+                const foreclosureBills = staff.foreclosure_bills || [];
                 const hasPaid =
                   allRegularMembers.some(m => !m.paid_other_date && (m.status === 'Paid' || m.status === 'Partial')) ||
                   odBills.some(b => b.status === 'Paid' || b.status === 'Partial') ||
-                  advanceBills.some(b => b.status === 'Paid' || b.status === 'Partial');
+                  advanceBills.some(b => b.status === 'Paid' || b.status === 'Partial') ||
+                  foreclosureBills.some(fc => fc.status === 'Paid' || fc.manager_status !== 'VERIFIED');
                 const hasReceived =
                   allRegularMembers.some(m => !m.paid_other_date && m.status === 'Received') ||
                   odBills.some(b => b.status === 'Received') ||
-                  advanceBills.some(b => b.status === 'Received');
+                  advanceBills.some(b => b.status === 'Received') ||
+                  foreclosureBills.some(fc => fc.status === 'Received' || fc.manager_status === 'VERIFIED');
 
+                const regEmi = staff.regular_emi_collected ?? staff.regular_collected ?? staff.collected ?? 0;
+                const regSaving = staff.regular_saving_collected || 0;
                 const regCollected = staff.regular_collected ?? staff.collected ?? 0;
                 const odEmi = staff.od_emi_collected || 0;
-                const advCollected = staff.advance_collected || 0;
+                const advEmi = staff.advance_emi_collected ?? staff.advance_collected ?? 0;
                 const penaltyAmt = staff.total_penalty ?? staff.od_penalty ?? 0;
-                const totalCash = staff.total_collected ?? (regCollected + odEmi + penaltyAmt + advCollected);
+                const fcCollected = staff.foreclosure_collected || 0;
+                const totalCash = staff.total_collected ?? (regEmi + regSaving + odEmi + penaltyAmt + advEmi + fcCollected);
                 const regPaidBills = staff.regular_paid_bills || 0;
                 const regTotalBills = staff.regular_total_bills || 0;
                 const odBillsCount = staff.od_bills_count || 0;
                 const advBillsCount = staff.advance_bills_count || 0;
-                const totalStaffBills = staff.total_bills_entered ?? (regPaidBills + odBillsCount + advBillsCount);
+                const fcBillsCount = staff.foreclosure_bills_count || 0;
+                const totalStaffBills = staff.total_bills_entered ?? (regPaidBills + odBillsCount + advBillsCount + fcBillsCount);
 
                 return (
                   <div key={staff.staff_id}>
@@ -428,25 +527,32 @@ export default function Collections() {
                           {totalStaffBills} Bills
                         </span>
                         <span className="text-[9px] font-bold text-slate-400 mt-1 text-center">
-                          {regPaidBills}/{regTotalBills} Reg{odBillsCount > 0 ? ` • ${odBillsCount} OD` : ''}{advBillsCount > 0 ? ` • ${advBillsCount} Adv` : ''}
+                          {regPaidBills}/{regTotalBills} Reg{odBillsCount > 0 ? ` • ${odBillsCount} OD` : ''}{advBillsCount > 0 ? ` • ${advBillsCount} Adv` : ''}{fcBillsCount > 0 ? ` • ${fcBillsCount} FC` : ''}
                         </span>
                       </div>
 
-                      {/* Regular Collected (Desktop) */}
+                      {/* Regular EMI + Saving (Desktop) */}
                       <div className="hidden md:flex min-w-0 flex-col items-end justify-center">
                         <p className={`text-base font-black tracking-tight ${col.text}`}>₹{regCollected.toLocaleString()}</p>
                         <p className="text-[9px] text-slate-500 font-bold">
-                          of ₹{(staff.target || 0).toLocaleString()} ({staff.efficiency}%)
+                          EMI ₹{regEmi.toLocaleString()} {regSaving > 0 ? `+ Sav ₹${regSaving.toLocaleString()}` : `(${staff.efficiency}%)`}
                         </p>
                       </div>
 
-                      {/* OD + Penalty + Adv (Desktop) */}
+                      {/* OD + Penalty + Adv + Foreclosure (Desktop) */}
                       <div className="hidden md:flex min-w-0 flex-col items-end justify-center">
-                        <p className={`text-base font-black tracking-tight ${odEmi > 0 ? 'text-amber-400' : 'text-slate-600'}`}>
-                          ₹{odEmi.toLocaleString()}
-                        </p>
-                        <p className={`text-[9px] font-bold ${penaltyAmt > 0 ? 'text-rose-400' : 'text-slate-600'}`}>
-                          + ₹{penaltyAmt.toLocaleString()} Pen{advCollected > 0 ? <span className="text-cyan-400"> • +₹{advCollected.toLocaleString()} Adv</span> : ''}
+                        {fcCollected > 0 ? (
+                          <p className="text-sm font-black tracking-tight text-amber-300">
+                            FC ₹{fcCollected.toLocaleString()}
+                          </p>
+                        ) : (
+                          <p className={`text-base font-black tracking-tight ${odEmi > 0 ? 'text-amber-400' : 'text-slate-600'}`}>
+                            ₹{odEmi.toLocaleString()}
+                          </p>
+                        )}
+                        <p className={`text-[9px] font-bold ${penaltyAmt > 0 ? 'text-rose-400' : 'text-slate-500'}`}>
+                          {fcCollected > 0 && odEmi > 0 ? `OD ₹${odEmi.toLocaleString()} • ` : ''}
+                          + ₹{penaltyAmt.toLocaleString()} Pen{advEmi > 0 ? <span className="text-cyan-400"> • +₹{advEmi.toLocaleString()} Adv</span> : ''}
                         </p>
                       </div>
 
@@ -456,7 +562,7 @@ export default function Collections() {
                           ₹{totalCash.toLocaleString()}
                         </p>
                         <p className="text-[8px] text-indigo-300/70 font-bold uppercase tracking-wider mt-1">
-                          Reg + OD + Pen{advCollected > 0 ? ' + Adv' : ''}
+                          EMI + Sav + OD + Pen{fcCollected > 0 ? ' + FC' : ''}
                         </p>
                       </div>
 
@@ -465,7 +571,7 @@ export default function Collections() {
                         <div>
                           <p className="text-[9px] text-slate-500 uppercase font-bold">Bills Entered</p>
                           <p className="text-xs font-black text-white">
-                            {totalStaffBills} Bills ({regPaidBills} Reg + {odBillsCount} OD{advBillsCount > 0 ? ` + ${advBillsCount} Adv` : ''})
+                            {totalStaffBills} Bills ({regPaidBills} Reg{odBillsCount > 0 ? ` + ${odBillsCount} OD` : ''}{advBillsCount > 0 ? ` + ${advBillsCount} Adv` : ''}{fcBillsCount > 0 ? ` + ${fcBillsCount} FC` : ''})
                           </p>
                         </div>
                         <div className="text-right">
@@ -473,14 +579,14 @@ export default function Collections() {
                           <p className="text-sm font-black text-white">₹{totalCash.toLocaleString()}</p>
                         </div>
                         <div>
-                          <p className="text-[9px] text-slate-500 uppercase font-bold">Regular</p>
-                          <p className={`text-xs font-black ${col.text}`}>₹{regCollected.toLocaleString()} / ₹{(staff.target || 0).toLocaleString()}</p>
+                          <p className="text-[9px] text-slate-500 uppercase font-bold">Reg EMI / Sav</p>
+                          <p className={`text-xs font-black ${col.text}`}>₹{regEmi.toLocaleString()} / ₹{regSaving.toLocaleString()}</p>
                         </div>
                         <div className="text-right">
-                          <p className="text-[9px] text-slate-500 uppercase font-bold">OD + Pen{advCollected > 0 ? ' + Adv' : ''}</p>
+                          <p className="text-[9px] text-slate-500 uppercase font-bold">OD+Pen / Foreclosure</p>
                           <p className="text-xs font-black text-amber-400">
-                            ₹{odEmi.toLocaleString()} <span className="text-rose-400">+ ₹{penaltyAmt.toLocaleString()}</span>
-                            {advCollected > 0 && <span className="text-cyan-400"> + ₹{advCollected.toLocaleString()}</span>}
+                            ₹{(odEmi + penaltyAmt).toLocaleString()}
+                            {fcCollected > 0 && <span className="text-rose-300"> • FC ₹{fcCollected.toLocaleString()}</span>}
                           </p>
                         </div>
                         <div className="col-span-2 flex items-center justify-between pt-2 border-t border-white/5">
@@ -532,39 +638,136 @@ export default function Collections() {
                     {isExpanded && (
                       <div className="bg-black/30 border-t border-white/5 px-5 md:px-10 py-6 space-y-6">
 
-                        {/* Staff Daily Breakdown Banner */}
-                        <div className="grid grid-cols-2 sm:grid-cols-6 gap-3 bg-white/[0.03] border border-white/10 rounded-2xl p-4">
+                        {/* Staff Daily Cash Tally Breakdown Banner */}
+                        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3 bg-white/[0.03] border border-white/10 rounded-2xl p-4">
                           <div>
-                            <p className="text-[9px] font-black text-slate-500 uppercase tracking-widest">Total Bills Entered</p>
+                            <p className="text-[9px] font-black text-slate-500 uppercase tracking-widest">Total Bills</p>
                             <p className="text-sm font-black text-white mt-0.5">{totalStaffBills} Bills</p>
-                            <p className="text-[9px] text-slate-400 font-semibold">{regPaidBills} Reg + {odBillsCount} OD{advBillsCount > 0 ? ` + ${advBillsCount} Adv` : ''}</p>
+                            <p className="text-[9px] text-slate-400 font-semibold">
+                              {regPaidBills} Reg{odBillsCount > 0 ? ` + ${odBillsCount} OD` : ''}{advBillsCount > 0 ? ` + ${advBillsCount} Adv` : ''}{fcBillsCount > 0 ? ` + ${fcBillsCount} FC` : ''}
+                            </p>
                           </div>
                           <div>
-                            <p className="text-[9px] font-black text-emerald-400 uppercase tracking-widest">Regular Collection</p>
-                            <p className="text-sm font-black text-emerald-400 mt-0.5">₹{regCollected.toLocaleString()}</p>
+                            <p className="text-[9px] font-black text-sky-400 uppercase tracking-widest">Regular EMI</p>
+                            <p className="text-sm font-black text-sky-400 mt-0.5">₹{regEmi.toLocaleString()}</p>
                             <p className="text-[9px] text-slate-400 font-semibold">{regPaidBills} / {regTotalBills} bills</p>
                           </div>
                           <div>
-                            <p className="text-[9px] font-black text-amber-400 uppercase tracking-widest">OD Collection</p>
-                            <p className="text-sm font-black text-amber-400 mt-0.5">₹{odEmi.toLocaleString()}</p>
-                            <p className="text-[9px] text-slate-400 font-semibold">{odBillsCount} overdue bills</p>
+                            <p className="text-[9px] font-black text-emerald-400 uppercase tracking-widest">Regular Savings</p>
+                            <p className="text-sm font-black text-emerald-400 mt-0.5">₹{regSaving.toLocaleString()}</p>
+                            <p className="text-[9px] text-slate-400 font-semibold">Non-foreclosed only</p>
                           </div>
                           <div>
-                            <p className="text-[9px] font-black text-rose-400 uppercase tracking-widest">Penalty (Late Fee)</p>
-                            <p className="text-sm font-black text-rose-400 mt-0.5">₹{penaltyAmt.toLocaleString()}</p>
-                            <p className="text-[9px] text-slate-400 font-semibold">Late fee collected</p>
+                            <p className="text-[9px] font-black text-amber-400 uppercase tracking-widest">OD + Penalty</p>
+                            <p className="text-sm font-black text-amber-400 mt-0.5">₹{(odEmi + penaltyAmt).toLocaleString()}</p>
+                            <p className="text-[9px] text-slate-400 font-semibold">OD ₹{odEmi.toLocaleString()} + Pen ₹{penaltyAmt.toLocaleString()}</p>
                           </div>
                           <div>
-                            <p className="text-[9px] font-black text-cyan-400 uppercase tracking-widest">Advance Collection</p>
-                            <p className="text-sm font-black text-cyan-400 mt-0.5">₹{advCollected.toLocaleString()}</p>
+                            <p className="text-[9px] font-black text-cyan-400 uppercase tracking-widest">Advance EMI</p>
+                            <p className="text-sm font-black text-cyan-400 mt-0.5">₹{advEmi.toLocaleString()}</p>
                             <p className="text-[9px] text-slate-400 font-semibold">{advBillsCount} early bills</p>
+                          </div>
+                          <div>
+                            <p className="text-[9px] font-black text-rose-400 uppercase tracking-widest">Foreclosure (EMI)</p>
+                            <p className="text-sm font-black text-amber-300 mt-0.5">₹{fcCollected.toLocaleString()}</p>
+                            <p className="text-[9px] text-slate-400 font-semibold">{fcBillsCount} force closed</p>
                           </div>
                           <div>
                             <p className="text-[9px] font-black text-indigo-400 uppercase tracking-widest">Grand Total Cash</p>
                             <p className="text-base font-black text-white mt-0.5">₹{totalCash.toLocaleString()}</p>
-                            <p className="text-[9px] text-indigo-300/70 font-semibold">Reg + OD + Pen + Adv</p>
+                            <p className="text-[9px] text-indigo-300/70 font-semibold">Exact Physical Cash</p>
                           </div>
                         </div>
+
+                        {/* Section 0: Force Closure Settlements Collected Today (Grouped 1 Row per Loan) */}
+                        {foreclosureBills.length > 0 && (
+                          <div>
+                            <div className="flex items-center justify-between flex-wrap gap-2 mb-3">
+                              <p className="text-[10px] font-black text-amber-300 uppercase tracking-widest flex items-center gap-2">
+                                <FaGavel className="text-amber-400" size={12} />
+                                Force Closure Settlements (EMI Only) — {foreclosureBills.length} Loan{foreclosureBills.length === 1 ? '' : 's'} (Total ₹{fcCollected.toLocaleString()})
+                              </p>
+                              <button
+                                onClick={(e) => { e.stopPropagation(); navigate('/foreclosures'); }}
+                                className="text-[9px] font-black uppercase text-amber-300 hover:text-white bg-amber-500/10 hover:bg-amber-500/25 border border-amber-500/25 px-2.5 py-1 rounded-lg flex items-center gap-1 transition-all"
+                              >
+                                Full Foreclosure Audit <FaArrowRight size={9} />
+                              </button>
+                            </div>
+                            <div className="bg-white/[0.03] border border-amber-500/25 rounded-2xl divide-y divide-white/5 overflow-hidden">
+                              {foreclosureBills.map((fc) => {
+                                const isVerified = fc.manager_status === 'VERIFIED' || fc.status === 'Received';
+                                const weekRange = formatWeekRanges(fc.foreclosed_week_numbers);
+                                return (
+                                  <div key={fc.loan_id} className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 px-4 py-3.5 hover:bg-white/[0.02]">
+                                    <div className="space-y-1.5">
+                                      <div className="flex items-center gap-2 flex-wrap">
+                                        <p className="text-xs font-black text-white uppercase">{fc.member_name}</p>
+                                        {fc.member_no && (
+                                          <span className="text-[9px] font-mono font-black text-amber-400 bg-amber-500/10 border border-amber-500/20 px-1.5 py-0.5 rounded">
+                                            {fc.member_no}
+                                          </span>
+                                        )}
+                                        <span className="text-[9px] font-bold text-indigo-300 bg-indigo-500/10 border border-indigo-500/20 px-2 py-0.5 rounded uppercase">
+                                          {fc.center_name}
+                                        </span>
+                                        <span className="text-[9px] font-black px-2 py-0.5 rounded uppercase bg-gradient-to-r from-amber-500/20 to-rose-500/20 border border-amber-500/40 text-amber-300">
+                                          FORCE CLOSED • {fc.waiver_percentage || 0}% WAIVER • EMI ONLY (NO SAVING)
+                                        </span>
+                                      </div>
+                                      <div className="flex items-center gap-2 flex-wrap text-[10px] font-bold text-slate-400">
+                                        <span>
+                                          {fc.foreclosed_weeks_count} Weeks ({weekRange})
+                                        </span>
+                                        <span>•</span>
+                                        <span>EMI Gross: <strong className="text-sky-400">{formatInr(fc.remaining_emi_gross)}</strong></span>
+                                        {Number(fc.waiver_amount) > 0 && (
+                                          <>
+                                            <span>•</span>
+                                            <span className="text-rose-400">Waiver: -{formatInr(fc.waiver_amount)}</span>
+                                          </>
+                                        )}
+                                        {Number(fc.excluded_saving_amount) > 0 && (
+                                          <>
+                                            <span>•</span>
+                                            <span className="inline-flex items-center gap-1 text-slate-300 bg-slate-500/15 border border-slate-500/30 px-1.5 py-0.5 rounded text-[9px]">
+                                              <FaBan size={8} /> {formatInr(fc.excluded_saving_amount)} Saving Excluded
+                                            </span>
+                                          </>
+                                        )}
+                                        <span>•</span>
+                                        <span className="text-teal-300">Passbook Bal: {formatInr(fc.existing_saving_balance)}</span>
+                                      </div>
+                                    </div>
+
+                                    <div className="flex items-center justify-between lg:justify-end gap-3 shrink-0">
+                                      <div className="lg:text-right">
+                                        <p className="text-sm font-black text-emerald-400">{formatInr(fc.net_settlement_paid)}</p>
+                                        <p className="text-[9px] font-bold text-slate-400 uppercase">{fc.payment_mode || 'Cash'} • Loan #{fc.loan_id}</p>
+                                      </div>
+                                      {isVerified ? (
+                                        <span className="text-[9px] font-black uppercase px-2.5 py-1.5 rounded-xl bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 flex items-center gap-1">
+                                          <FaCheckCircle size={10} /> Verified
+                                        </span>
+                                      ) : (
+                                        <button
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            setVerifyModalFc(fc);
+                                            setVerifyRemarks('');
+                                          }}
+                                          className="px-3 py-1.5 bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-slate-950 font-black text-[9px] uppercase tracking-wider rounded-xl shadow-lg flex items-center gap-1 transition-all"
+                                        >
+                                          <FaCheckCircle size={10} /> Verify &amp; Approve
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
 
                         {/* Section 1: OD Bills & Penalty Collected Today */}
                         {odBills.length > 0 && (
@@ -584,7 +787,7 @@ export default function Collections() {
                           <div>
                             <p className="text-[10px] font-black text-cyan-400 uppercase tracking-widest mb-3 flex items-center gap-2">
                               <FaCalendarAlt className="text-cyan-400" size={11} />
-                              Advance Bills Collected Today — {advanceBills.length} Bills (Total ₹{advCollected.toLocaleString()})
+                              Advance Bills Collected Today — {advanceBills.length} Bills (Total ₹{advEmi.toLocaleString()})
                             </p>
                             <div className="bg-white/[0.03] border border-cyan-500/20 rounded-2xl divide-y divide-white/5 overflow-hidden">
                               {advanceBills.map((b) => renderExtraBillRow(b, true))}
@@ -740,6 +943,78 @@ export default function Collections() {
           </div>
         </div>
       </main>
+
+      {/* Verify Force Closure Modal */}
+      {verifyModalFc && (
+        <div className="fixed inset-0 z-[120] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-[#0c0c14] border border-white/10 rounded-3xl max-w-md w-full p-6 shadow-2xl space-y-4">
+            <div className="flex justify-between items-start gap-3">
+              <div>
+                <p className="text-[10px] font-black text-amber-400 uppercase tracking-widest">Verify Force Closure</p>
+                <h3 className="text-lg font-black text-white uppercase">{verifyModalFc.member_name}</h3>
+                <p className="text-[10px] text-slate-400 font-bold mt-0.5">
+                  {verifyModalFc.member_no} • {verifyModalFc.center_name} • Loan #{verifyModalFc.loan_id}
+                </p>
+              </div>
+              <button
+                onClick={() => setVerifyModalFc(null)}
+                className="p-2 bg-white/5 rounded-xl text-slate-400 hover:text-white"
+              >
+                <FaTimes size={14} />
+              </button>
+            </div>
+
+            <div className="bg-white/[0.03] border border-white/10 rounded-2xl p-4 space-y-2 text-xs">
+              <div className="flex justify-between">
+                <span className="text-slate-400 font-bold">EMI Gross Due</span>
+                <span className="font-black text-sky-400">{formatInr(verifyModalFc.remaining_emi_gross)}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-400 font-bold">Excluded Future Savings</span>
+                <span className="font-black text-slate-400 line-through">{formatInr(verifyModalFc.excluded_saving_amount)} (Not Charged)</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-400 font-bold">Waiver ({verifyModalFc.waiver_percentage || 0}%)</span>
+                <span className="font-black text-rose-400">-{formatInr(verifyModalFc.waiver_amount)}</span>
+              </div>
+              <div className="flex justify-between pt-2 border-t border-white/10">
+                <span className="text-white font-black uppercase">Net Cash Collected ({verifyModalFc.payment_mode || 'Cash'})</span>
+                <span className="text-base font-black text-emerald-400">{formatInr(verifyModalFc.net_settlement_paid)}</span>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1.5">
+                Manager Remarks (Optional)
+              </label>
+              <input
+                type="text"
+                value={verifyRemarks}
+                onChange={(e) => setVerifyRemarks(e.target.value)}
+                placeholder="e.g. Physical cash received & verified..."
+                className="w-full bg-[#05050a] border border-white/10 rounded-xl px-4 py-2.5 text-xs font-bold text-white focus:outline-none focus:border-emerald-500"
+              />
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                onClick={() => setVerifyModalFc(null)}
+                className="px-4 py-2.5 bg-white/5 hover:bg-white/10 rounded-xl text-xs font-bold text-slate-300"
+              >
+                Cancel
+              </button>
+              <button
+                disabled={verifyingLoanId === verifyModalFc.loan_id}
+                onClick={handleVerifyForeclosure}
+                className="px-5 py-2.5 bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 disabled:opacity-50 text-slate-950 font-black text-xs uppercase tracking-wider rounded-xl flex items-center gap-1.5"
+              >
+                <FaCheckCircle size={12} />
+                {verifyingLoanId === verifyModalFc.loan_id ? 'Verifying...' : 'Verify & Approve'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
